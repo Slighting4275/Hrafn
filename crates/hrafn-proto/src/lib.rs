@@ -6,6 +6,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod command;
+
 /// Random-input test helpers (public so every crate's tests can use them).
 #[doc(hidden)]
 pub mod fuzz;

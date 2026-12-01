@@ -1,58 +1,26 @@
 //! Service-worker side: native port, debugger sessions, command handlers.
 
 use crate::js::{self, call, from_js, get, now, sleep, to_js};
-use crate::network::NetworkLog;
+use crate::debugger::{BrowserDebugger, Recording, Tab, Tabs};
+use crate::navigation::{self, ObservedTab};
+use crate::page::{self, DEFAULT_MAX_CHARS, EXTENSION_FRAME_DENIED, PAGE_FALLBACK_NOTICE, PageAdapter, arg, arg_str, bounded_text, js_str};
 use crate::{ax, keys};
-use hrafn_proto::{HOST_NAME, Request, Response};
+use hrafn_proto::Request;
+use hrafn_proto::command::{Click, TargetPoint};
 use js_sys::{Function, Reflect};
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
+use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 const LOG_CAP: usize = 2000;
-const DEFAULT_MAX_CHARS: usize = 30_000;
-const EXTENSION_FRAME_DENIED: &str = "Cannot access a chrome-extension:// URL of different extension";
-const PAGE_FALLBACK_NOTICE: &str = "Another extension's frame blocks the debugger. Use page text and CSS selectors for main-page controls.";
-
-#[derive(Default)]
-struct TabLog {
-    console: VecDeque<Value>,
-    net: NetworkLog,
-    sse: VecDeque<Value>,
-}
-
-/// A recording in progress on one tab.
-#[derive(Default)]
-struct Recording {
-    start_url: String,
-    steps: Vec<Value>,
-    script_id: Option<String>,
-}
-
-/// A fake response for requests whose URL matches `pattern`.
-#[derive(Clone)]
-struct Override {
-    pattern: String,
-    status: u16,
-    content_type: String,
-    body: String,
-}
 
 #[derive(Default)]
 struct State {
-    port: Option<JsValue>,
     page_action: Option<Function>,
-    reconnect_delay: i32,
-    current_tab: Option<i64>,
-    attached: HashSet<i64>,
-    refs: HashMap<i64, HashMap<String, i64>>,
-    logs: HashMap<i64, TabLog>,
-    recordings: HashMap<i64, Recording>,
-    overrides: HashMap<i64, Vec<Override>>,
-    headers: HashMap<i64, serde_json::Map<String, Value>>,
-    last_tree: HashMap<i64, String>,
+    tabs: Tabs,
     style_seq: u32,
     click_seq: u64,
     clicking_tabs: HashSet<i64>,
@@ -96,20 +64,15 @@ const RECORDER_JS: &str = r#"(() => {
 })()"#;
 
 thread_local! {
-    static STATE: RefCell<State> = RefCell::new(State { reconnect_delay: 1000, ..Default::default() });
+    static STATE: RefCell<State> = RefCell::default();
 }
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with(|s| f(&mut s.borrow_mut()))
 }
 
-fn forget_debugger(tab: i64) {
-    with(|s| {
-        s.attached.remove(&tab);
-        if let Some(log) = s.logs.get_mut(&tab) {
-            log.net.reset_session();
-        }
-    });
+fn browser_tab(tab: i64) -> Result<Rc<Tab>, String> {
+    with(|state| state.tabs.get(tab)).ok_or_else(|| format!("there is no tab {tab} (see `hrafn tabs`)"))
 }
 
 struct ClickGuard(i64);
@@ -152,94 +115,54 @@ pub fn start(page_action: Function) {
     js::listen(
         &["chrome", "debugger", "onDetach"],
         Closure::<dyn FnMut(JsValue, JsValue)>::new(|source: JsValue, _reason: JsValue| {
-            if let Some(tab) = get(&source, "tabId").as_f64() {
-                forget_debugger(tab as i64);
+            if let Some(tab) = get(&source, "tabId").as_f64()
+                && let Ok(session) = browser_tab(tab as i64)
+            {
+                session.detached();
             }
         })
         .into_js_value(),
     );
     js::listen(
+        &["chrome", "tabs", "onUpdated"],
+        Closure::<dyn FnMut(JsValue, JsValue, JsValue)>::new(|tab: JsValue, change: JsValue, _info: JsValue| {
+            let loading = get(&change, "status").as_string().as_deref() == Some("loading");
+            if (loading || get(&change, "url").is_string())
+                && let Some(tab) = tab.as_f64()
+                && let Ok(session) = browser_tab(tab as i64)
+            {
+                session.note_load(loading);
+            }
+        }).into_js_value(),
+    );
+    js::listen(
         &["chrome", "tabs", "onRemoved"],
         closure1(|tab: JsValue| {
             if let Some(t) = tab.as_f64().map(|t| t as i64) {
-                with(|s| {
-                    s.attached.remove(&t);
-                    s.refs.remove(&t);
-                    s.logs.remove(&t);
-                    s.recordings.remove(&t);
-                    s.overrides.remove(&t);
-                    s.headers.remove(&t);
-                    s.last_tree.remove(&t);
-                    if s.current_tab == Some(t) {
-                        s.current_tab = None;
-                    }
-                });
+                with(|s| s.tabs.close(t));
             }
         }),
     );
-    // A periodic alarm wakes the worker and reconnects if the host went away.
-    js::listen(&["chrome", "alarms", "onAlarm"], closure1(|_| ensure_connected()));
-    spawn_local(async {
-        let _ = call(&["chrome", "alarms"], "create", vec!["hrafn-keepalive".into(), to_js(&json!({"periodInMinutes": 1}))]).await;
-    });
-    ensure_connected();
+    crate::native::start(handle);
 }
 
-fn ensure_connected() {
-    if with(|s| s.port.is_some()) {
-        return;
-    }
-    let Some(port) = js::call_sync(&js::path(&["chrome", "runtime"]), "connectNative", &HOST_NAME.into()) else {
-        return;
-    };
-    js::listen_on(&get(&port, "onMessage"), closure1(|msg: JsValue| {
-        if let Ok(req) = serde_json::from_value::<Request>(from_js(msg)) {
-            spawn_local(handle(req));
-        }
-    }));
-    js::listen_on(&get(&port, "onDisconnect"), closure1(|_| {
-        let delay = with(|s| {
-            s.port = None;
-            let d = s.reconnect_delay;
-            s.reconnect_delay = (d * 2).min(30_000);
-            d
-        });
-        spawn_local(async move {
-            sleep(delay).await;
-            ensure_connected();
-        });
-    }));
-    with(|s| s.port = Some(port));
-    // The port only counts as working once a message round-trips; reset backoff
-    // after it has stayed up for a while.
-    spawn_local(async {
-        sleep(5000).await;
-        with(|s| {
-            if s.port.is_some() {
-                s.reconnect_delay = 1000;
-            }
-        });
-    });
-}
-
-async fn handle(req: Request) {
-    let id = req.id;
-    let resp = match dispatch(&req).await {
-        Ok(v) => Response::ok(id, v),
-        Err(e) => Response::err(id, e),
-    };
-    let msg = serde_json::to_value(&resp).unwrap_or(Value::Null);
-    if let Some(port) = with(|s| s.port.clone()) {
-        let _ = js::call_sync(&port, "postMessage", &to_js(&msg));
-    }
+async fn handle(request: Request) -> Result<Value, String> {
+    dispatch(&request).await
 }
 
 // ------------------------------------------------------------------ events
 
 fn on_cdp_event(tab: i64, method: &str, p: Value) {
+    let Ok(session) = browser_tab(tab) else {
+        return;
+    };
+    if method == "Page.frameNavigated" && p["frame"].get("parentId").is_none() {
+        session.navigated(&p["frame"]["url"]);
+        return;
+    }
     let t = now();
-    with(|s| {
-        let log = s.logs.entry(tab).or_default();
+    session.data(|data| {
+        let log = &mut data.log;
         let push = |q: &mut VecDeque<Value>, v: Value| {
             if q.len() >= LOG_CAP {
                 q.pop_front();
@@ -277,15 +200,9 @@ fn on_cdp_event(tab: i64, method: &str, p: Value) {
                 let url = log.net.entries.iter().rev().find(|e| e["id"] == p["requestId"]).map(|e| e["url"].clone()).unwrap_or(Value::Null);
                 push(&mut log.sse, json!({"ts": t, "id": p["requestId"], "url": url, "event": p["eventName"], "data": p["data"]}));
             }
-            "Page.frameNavigated" if p["frame"].get("parentId").is_none() => {
-                s.refs.remove(&tab);
-                if let Some(rec) = s.recordings.get_mut(&tab) {
-                    rec.steps.push(json!({"type": "navigate", "url": p["frame"]["url"]}));
-                }
-            }
             "Runtime.bindingCalled" if p["name"] == "__hrafnRecord" => {
                 if let (Some(rec), Some(step)) = (
-                    s.recordings.get_mut(&tab),
+                    data.recording.as_mut(),
                     p["payload"].as_str().and_then(|j| serde_json::from_str::<Value>(j).ok()),
                 ) {
                     crate::record::record_step(&mut rec.steps, step);
@@ -295,139 +212,145 @@ fn on_cdp_event(tab: i64, method: &str, p: Value) {
         }
     });
     if method == "Fetch.requestPaused" {
-        spawn_local(answer_paused(tab, p));
+        let reply = session.paused_http_request(ChromeDebugger(tab), p);
+        spawn_local(async move {
+            let _ = reply.await;
+        });
     }
-}
-
-/// Answer an intercepted request with its override, or let it through.
-async fn answer_paused(tab: i64, p: Value) {
-    use base64::Engine;
-    let url = p["request"]["url"].as_str().unwrap_or("").to_string();
-    let id = p["requestId"].clone();
-    let hit = with(|s| s.overrides.get(&tab).and_then(|list| list.iter().find(|o| crate::glob::matches(&o.pattern, &url)).cloned()));
-    let _ = match hit {
-        Some(o) => {
-            let body = base64::engine::general_purpose::STANDARD.encode(o.body.as_bytes());
-            cdp_raw(
-                tab,
-                "Fetch.fulfillRequest",
-                json!({"requestId": id, "responseCode": o.status,
-                       "responseHeaders": [{"name": "Content-Type", "value": o.content_type}, {"name": "Access-Control-Allow-Origin", "value": "*"}],
-                       "body": body}),
-            )
-            .await
-        }
-        None => cdp_raw(tab, "Fetch.continueRequest", json!({"requestId": id})).await,
-    };
 }
 
 // ------------------------------------------------------------------ helpers
 
-fn arg<'a>(r: &'a Request, k: &str) -> &'a Value {
-    &r.args[k]
+async fn raw_tab_info(tab: i64) -> Result<Value, String> {
+    let reply = call(&["chrome", "tabs"], "get", vec![JsValue::from(tab as f64)]).await?;
+    Ok(from_js(reply))
 }
 
-fn arg_str(r: &Request, k: &str) -> Result<String, String> {
-    arg(r, k).as_str().map(String::from).ok_or_else(|| format!("missing `{k}`"))
+fn tab_summary(tab: &Value) -> Value {
+    json!({"id": tab["id"], "title": tab["title"], "url": tab["url"], "status": tab["status"], "windowId": tab["windowId"]})
 }
 
 async fn tab_info(tab: i64) -> Result<Value, String> {
-    let t = from_js(call(&["chrome", "tabs"], "get", vec![JsValue::from(tab as f64)]).await?);
-    Ok(json!({"id": t["id"], "title": t["title"], "url": t["url"], "status": t["status"], "windowId": t["windowId"]}))
+    Ok(tab_summary(&raw_tab_info(tab).await?))
 }
 
 /// The tab a command acts on: explicit, else current, else the focused window's active tab.
 async fn target_tab(req: &Request) -> Result<i64, String> {
-    if let Some(t) = req.tab {
-        tab_info(t).await.map_err(|_| format!("there is no tab {t} (see `hrafn tabs`)"))?;
-        return Ok(t);
-    }
-    if let Some(t) = with(|s| s.current_tab) {
-        if tab_info(t).await.is_ok() {
-            return Ok(t);
+    let tab = if let Some(tab) = req.tab {
+        tab_info(tab).await.map_err(|_| format!("there is no tab {tab} (see `hrafn tabs`)"))?;
+        tab
+    } else {
+        let current = with(|s| s.tabs.current);
+        if let Some(tab) = current {
+            if tab_info(tab).await.is_ok() {
+                return Ok(tab);
+            }
+            with(|s| s.tabs.close(tab));
         }
-        with(|s| s.current_tab = None);
+        let tabs = from_js(call(&["chrome", "tabs"], "query", vec![to_js(&json!({"active": true, "lastFocusedWindow": true}))]).await?);
+        tabs[0]["id"].as_i64().ok_or("no tab is open")?
+    };
+    with(|s| s.tabs.track(tab));
+    Ok(tab)
+}
+
+struct ChromeDebugger(i64);
+
+impl BrowserDebugger for ChromeDebugger {
+    async fn connect(&self) -> Result<(), String> {
+        let tab = self.0;
+        let url = tab_info(tab).await?["url"].as_str().unwrap_or("").to_owned();
+        if !(url.starts_with("http://") || url.starts_with("https://") || url.starts_with("file://") || url == "about:blank" || url.is_empty()) {
+            return Err(format!("the browser does not allow extensions to control this page ({url})"));
+        }
+        // Right after cross-site navigation the browser can refuse to attach for a moment.
+        let mut last_error = String::new();
+        for attempt in 0..8 {
+            if attempt > 0 {
+                sleep(300).await;
+            }
+            match call(&["chrome", "debugger"], "attach", vec![to_js(&json!({"tabId": tab})), "1.3".into()]).await {
+                Ok(_) => return Ok(()),
+                Err(e) if e.contains("Already attached") || e.contains("already attached") => return Ok(()),
+                Err(e) if e == EXTENSION_FRAME_DENIED => return Err(format!("{e}. {PAGE_FALLBACK_NOTICE}")),
+                Err(e) => last_error = e,
+            }
+        }
+        Err(format!(
+            "could not attach to tab {tab}: {last_error} (close DevTools on that tab if it is open; another extension's frame in the page can also block this)"
+        ))
     }
-    let tabs = from_js(call(&["chrome", "tabs"], "query", vec![to_js(&json!({"active": true, "lastFocusedWindow": true}))]).await?);
-    tabs[0]["id"].as_i64().ok_or_else(|| "no tab is open".to_string())
+
+    async fn initialize(&self) -> Result<(), String> {
+        for domain in ["Page.enable", "Runtime.enable", "Network.enable", "Log.enable", "DOM.enable"] {
+            self.send(domain, json!({})).await?;
+        }
+        let tab = browser_tab(self.0)?;
+        tab.restore_http(self).await?;
+        if tab.data(|data| data.recording.is_some()) {
+            install_recorder(self.0).await?;
+        }
+        Ok(())
+    }
+
+    async fn disconnect(&self) -> Result<(), String> {
+        call(&["chrome", "debugger"], "detach", vec![to_js(&json!({"tabId": self.0}))]).await?;
+        Ok(())
+    }
+
+    async fn send(&self, method: &str, params: Value) -> Result<Value, String> {
+        let reply = call(
+            &["chrome", "debugger"],
+            "sendCommand",
+            vec![to_js(&json!({"tabId": self.0})), method.into(), to_js(&params)],
+        ).await.map_err(|error| format!("{method}: {error}"))?;
+        Ok(from_js(reply))
+    }
+
+    async fn wait_to_reattach(&self) {
+        sleep(200).await;
+    }
 }
 
 async fn attach(tab: i64) -> Result<(), String> {
-    if with(|s| s.attached.contains(&tab)) {
-        return Ok(());
-    }
-    let url = tab_info(tab).await?["url"].as_str().unwrap_or("").to_string();
-    if !(url.starts_with("http://") || url.starts_with("https://") || url.starts_with("file://") || url == "about:blank" || url.is_empty()) {
-        return Err(format!("the browser does not allow extensions to control this page ({url})"));
-    }
-    // Right after a click starts a cross-site navigation the browser can refuse to
-    // attach for a moment, so retry briefly before giving up.
-    let mut last_err = String::new();
-    let mut attached = false;
-    for attempt in 0..8 {
-        if attempt > 0 {
-            sleep(300).await;
-        }
-        match call(&["chrome", "debugger"], "attach", vec![to_js(&json!({"tabId": tab})), "1.3".into()]).await {
-            Ok(_) => {
-                attached = true;
-                break;
-            }
-            Err(e) if e.contains("Already attached") || e.contains("already attached") => {
-                attached = true;
-                break;
-            }
-            Err(e) if e == EXTENSION_FRAME_DENIED => return Err(format!("{e}. {PAGE_FALLBACK_NOTICE}")),
-            Err(e) => last_err = e,
-        }
-    }
-    if !attached {
-        return Err(format!(
-            "could not attach to tab {tab}: {last_err} (close DevTools on that tab if it is open; another extension's frame in the page can also block this)"
-        ));
-    }
-    with(|s| {
-        s.attached.insert(tab);
-        s.logs.entry(tab).or_default();
-    });
-    for domain in ["Page.enable", "Runtime.enable", "Network.enable", "Log.enable", "DOM.enable"] {
-        cdp_raw(tab, domain, json!({})).await?;
-    }
-    apply_tab_settings(tab).await
+    browser_tab(tab)?.attach(&ChromeDebugger(tab)).await
 }
 
 async fn cdp_raw(tab: i64, method: &str, params: Value) -> Result<Value, String> {
-    let r = call(&["chrome", "debugger"], "sendCommand", vec![to_js(&json!({"tabId": tab})), method.into(), to_js(&params)])
-        .await
-        .map_err(|e| format!("{method}: {e}"))?;
-    Ok(from_js(r))
+    ChromeDebugger(tab).send(method, params).await
 }
 
 async fn cdp(tab: i64, method: &str, params: Value) -> Result<Value, String> {
-    attach(tab).await?;
-    match cdp_raw(tab, method, params.clone()).await {
-        // The browser can drop the debugger mid-command (e.g. while it first shows
-        // its "debugging" bar). Reattach once and retry.
-        Err(e) if e.contains("Detached") || e.contains("not attached") => {
-            forget_debugger(tab);
-            sleep(200).await;
-            attach(tab).await?;
-            cdp_raw(tab, method, params).await
-        }
-        other => other,
+    browser_tab(tab)?.send(&ChromeDebugger(tab), method, params).await
+}
+
+struct ChromeTab {
+    id: i64,
+    state: Rc<Tab>,
+}
+
+impl ObservedTab for ChromeTab {
+    async fn snapshot(&self) -> Result<Value, String> {
+        raw_tab_info(self.id).await
+    }
+
+    fn load_revision(&self) -> u64 {
+        self.state.load_revision()
+    }
+
+    fn now(&self) -> f64 {
+        now()
+    }
+
+    async fn pause(&self, ms: i32) {
+        sleep(ms).await;
     }
 }
 
-async fn wait_load(tab: i64, timeout_ms: f64) -> Result<(), String> {
-    sleep(150).await;
-    let end = now() + timeout_ms;
-    while now() < end {
-        if tab_info(tab).await?["status"] == "complete" {
-            return Ok(());
-        }
-        sleep(150).await;
-    }
-    Err("the page did not finish loading in time".into())
+async fn wait_load(tab: i64, before_navigation: Option<u64>) -> Result<Value, String> {
+    let browser = ChromeTab { id: tab, state: browser_tab(tab)? };
+    let ready = navigation::wait_for_load(&browser, before_navigation, 60_000.0).await?;
+    Ok(tab_summary(&ready))
 }
 
 async fn eval(tab: i64, expr: &str) -> Result<Value, String> {
@@ -445,10 +368,13 @@ async fn eval(tab: i64, expr: &str) -> Result<Value, String> {
 
 /// Fresh accessibility tree for a tab; also stores the refs it hands out.
 async fn read_tree(tab: i64, root: Option<i64>, max: usize) -> Result<ax::Rendered, String> {
+    let state = browser_tab(tab)?;
+    state.attach(&ChromeDebugger(tab)).await?;
+    let document = state.document();
     let r = cdp(tab, "Accessibility.getFullAXTree", json!({})).await?;
     let nodes = r["nodes"].as_array().cloned().unwrap_or_default();
     let rendered = ax::render(&nodes, root, max);
-    with(|s| s.refs.insert(tab, rendered.refs.clone()));
+    state.set_refs(document, rendered.refs.clone())?;
     Ok(rendered)
 }
 
@@ -456,7 +382,7 @@ async fn read_tree(tab: i64, root: Option<i64>, max: usize) -> Result<ax::Render
 async fn resolve(tab: i64, target: &str) -> Result<i64, String> {
     let is_ref = target.len() > 1 && target.starts_with('e') && target[1..].chars().all(|c| c.is_ascii_digit());
     if is_ref {
-        return with(|s| s.refs.get(&tab).and_then(|m| m.get(target)).copied())
+        return browser_tab(tab)?.resolve_ref(target)
             .ok_or_else(|| format!("unknown ref {target}: run `hrafn read` first (refs reset when the page changes)"));
     }
     let doc = cdp(tab, "DOM.getDocument", json!({"depth": 0})).await?;
@@ -515,62 +441,27 @@ fn mouse_event(kind: &str, x: f64, y: f64, button: &str, count: u32) -> Value {
     p
 }
 
-/// A point to act on: `at: [x, y]`, else the centre of `target` (ref or selector).
-async fn point(r: &Request, tab: i64, target_key: &str, at_key: &str) -> Result<(f64, f64, String), String> {
-    if let Some(at) = arg(r, at_key).as_array() {
-        let x = at.first().and_then(Value::as_f64).ok_or("bad x")?;
-        let y = at.get(1).and_then(Value::as_f64).ok_or("bad y")?;
+async fn resolve_point(tab: i64, point: &TargetPoint<'_>) -> Result<(f64, f64, String), String> {
+    if let Some([x, y]) = point.coordinates()? {
         return Ok((x, y, format!("{x},{y}")));
     }
-    let target = arg_str(r, target_key)?;
-    let b = resolve(tab, &target).await?;
+    let target = point.target()?;
+    let b = resolve(tab, target).await?;
     let (x, y) = center(tab, b).await?;
-    Ok((x, y, target))
-}
-
-/// Re-apply per-tab settings after (re)attaching: headers, overrides, recorder.
-async fn apply_tab_settings(tab: i64) -> Result<(), String> {
-    let (headers, overrides, recording) = with(|s| {
-        (
-            s.headers.get(&tab).cloned(),
-            s.overrides.get(&tab).map(|v| v.iter().map(|o| o.pattern.clone()).collect::<Vec<_>>()),
-            s.recordings.contains_key(&tab),
-        )
-    });
-    if let Some(h) = headers {
-        cdp_raw(tab, "Network.setExtraHTTPHeaders", json!({"headers": h})).await?;
-    }
-    match overrides {
-        Some(patterns) if !patterns.is_empty() => {
-            let p: Vec<Value> = patterns.iter().map(|u| json!({"urlPattern": u, "requestStage": "Request"})).collect();
-            cdp_raw(tab, "Fetch.enable", json!({"patterns": p})).await?;
-        }
-        _ => {
-            let _ = cdp_raw(tab, "Fetch.disable", json!({})).await;
-        }
-    }
-    if recording {
-        install_recorder(tab).await?;
-    }
-    Ok(())
+    Ok((x, y, target.to_owned()))
 }
 
 async fn install_recorder(tab: i64) -> Result<(), String> {
     cdp_raw(tab, "Runtime.addBinding", json!({"name": "__hrafnRecord"})).await?;
     let r = cdp_raw(tab, "Page.addScriptToEvaluateOnNewDocument", json!({"source": RECORDER_JS})).await?;
     let id = r["identifier"].as_str().map(String::from);
-    with(|s| {
-        if let Some(rec) = s.recordings.get_mut(&tab) {
+    browser_tab(tab)?.data(|data| {
+        if let Some(rec) = &mut data.recording {
             rec.script_id = id;
         }
     });
     cdp_raw(tab, "Runtime.evaluate", json!({"expression": RECORDER_JS})).await?;
     Ok(())
-}
-
-/// JSON string literal, for putting a value into a small JS expression safely.
-fn js_str(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
 
 // ------------------------------------------------------------------ commands
@@ -583,7 +474,7 @@ async fn dispatch(r: &Request) -> Result<Value, String> {
             Ok(json!({"extension": version, "browser": ua}))
         }
         "tabs" => {
-            let cur = with(|s| s.current_tab);
+            let cur = with(|s| s.tabs.current);
             let tabs = from_js(call(&["chrome", "tabs"], "query", vec![to_js(&json!({}))]).await?);
             Ok(Value::Array(
                 tabs.as_array()
@@ -599,19 +490,26 @@ async fn dispatch(r: &Request) -> Result<Value, String> {
             // page from its very first request.
             let t = from_js(call(&["chrome", "tabs"], "create", vec![to_js(&json!({"url": "about:blank", "active": true}))]).await?);
             let id = t["id"].as_i64().ok_or("could not open a tab")?;
-            with(|s| s.current_tab = Some(id));
-            if url != "about:blank" {
-                let _ = attach(id).await;
-                call(&["chrome", "tabs"], "update", vec![JsValue::from(id as f64), to_js(&json!({"url": url}))]).await?;
+            with(|s| {
+                s.tabs.track(id);
+                s.tabs.current = Some(id);
+            });
+            if url == "about:blank" {
+                return wait_load(id, None).await;
             }
-            wait_load(id, 60_000.0).await?;
-            tab_info(id).await
+            let _ = attach(id).await;
+            let before = browser_tab(id)?.load_revision();
+            call(&["chrome", "tabs"], "update", vec![JsValue::from(id as f64), to_js(&json!({"url": url}))]).await?;
+            wait_load(id, Some(before)).await
         }
         "switch" => {
             let id = arg(r, "id").as_i64().ok_or("missing tab id")?;
             let t = from_js(call(&["chrome", "tabs"], "update", vec![JsValue::from(id as f64), to_js(&json!({"active": true}))]).await?);
             let _ = call(&["chrome", "windows"], "update", vec![to_js(&t["windowId"]), to_js(&json!({"focused": true}))]).await;
-            with(|s| s.current_tab = Some(id));
+            with(|s| {
+                s.tabs.track(id);
+                s.tabs.current = Some(id);
+            });
             tab_info(id).await
         }
         "close" => {
@@ -620,19 +518,12 @@ async fn dispatch(r: &Request) -> Result<Value, String> {
                 None => target_tab(r).await?,
             };
             call(&["chrome", "tabs"], "remove", vec![JsValue::from(id as f64)]).await?;
-            with(|s| {
-                if s.current_tab == Some(id) {
-                    s.current_tab = None;
-                }
-            });
+            with(|s| s.tabs.close(id));
             Ok(json!(format!("closed tab {id}")))
         }
         "detach" => {
             let tab = target_tab(r).await?;
-            if with(|s| s.attached.contains(&tab)) {
-                call(&["chrome", "debugger"], "detach", vec![to_js(&json!({"tabId": tab}))]).await?;
-                forget_debugger(tab);
-            }
+            browser_tab(tab)?.detach(&ChromeDebugger(tab)).await?;
             Ok(json!(format!("stopped debugging tab {tab}")))
         }
         "cookies" => cookies(r).await,
@@ -642,21 +533,10 @@ async fn dispatch(r: &Request) -> Result<Value, String> {
         }
         _ => {
             let tab = target_tab(r).await?;
-            page_command(r, tab).await
+            let _click_guard = if r.cmd == Click::NAME { Some(ClickGuard::acquire(tab)?) } else { None };
+            page::execute(&ChromePage(tab), r).await
         }
     }
-}
-
-fn bounded_text(value: &Value, max: usize) -> String {
-    let text = value.as_str().unwrap_or("");
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let mut cut = max;
-    while !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    format!("{}\n… (truncated)", &text[..cut])
 }
 
 async fn main_page_action(tab: i64, url: &str, command: &str, args: &Value) -> Result<Value, String> {
@@ -675,186 +555,85 @@ async fn main_page_action(tab: i64, url: &str, command: &str, args: &Value) -> R
     result[0]["result"].get("value").cloned().ok_or_else(|| "the main page did not return a result".into())
 }
 
-#[derive(Clone, Copy)]
-enum FallbackCommand {
-    Read,
-    Html,
-    Click,
-    Type,
-    Focus,
-    Select,
-}
+struct ChromePage(i64);
 
-impl FallbackCommand {
-    fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "read" => Self::Read,
-            "html" => Self::Html,
-            "click" => Self::Click,
-            "type" => Self::Type,
-            "focus" => Self::Focus,
-            "select" => Self::Select,
-            _ => return None,
+impl PageAdapter for ChromePage {
+    async fn check_debugger(&self) -> Result<(), String> {
+        cdp(self.0, "Runtime.evaluate", json!({"expression": "true", "returnByValue": true})).await?;
+        Ok(())
+    }
+
+    async fn debugger_command(&self, request: &Request) -> Result<Value, String> {
+        debugger_page_command(request, self.0).await
+    }
+
+    async fn evaluate(&self, expression: &str) -> Result<Value, String> {
+        eval(self.0, expression).await
+    }
+
+    async fn tab_info(&self) -> Result<Value, String> {
+        tab_info(self.0).await
+    }
+
+    async fn main_page_action(&self, url: &str, command: &str, args: &Value) -> Result<Value, String> {
+        main_page_action(self.0, url, command, args).await
+    }
+
+    async fn prepare_click(&self, click: &Click<'_>) -> Result<(f64, f64, String), String> {
+        let (x, y, target) = resolve_point(self.0, &click.point).await?;
+        mouse(self.0, "mouseMoved", x, y).await?;
+        Ok((x, y, target))
+    }
+
+    async fn send_click(&self, x: f64, y: f64, button: &str, count: u32) -> Result<(), String> {
+        for n in 1..=count {
+            for event in ["mousePressed", "mouseReleased"] {
+                cdp_raw(self.0, "Input.dispatchMouseEvent", mouse_event(event, x, y, button, n)).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn next_click_id(&self) -> String {
+        with(|state| {
+            state.click_seq = state.click_seq.wrapping_add(1);
+            state.click_seq.to_string()
         })
     }
-}
 
-async fn page_fallback(r: &Request, tab: i64, command: FallbackCommand) -> Result<Value, String> {
-    let info = tab_info(tab).await?;
-    let url = info["url"].as_str().ok_or("the tab has no page URL")?;
-    let run = || main_page_action(tab, url, &r.cmd, &r.args);
-    match command {
-        FallbackCommand::Read => {
-            let mode = arg(r, "mode").as_str().unwrap_or("both");
-            if mode == "tree" {
-                return Err(PAGE_FALLBACK_NOTICE.into());
-            }
-            let max = arg(r, "max_chars").as_u64().map(|m| m as usize).unwrap_or(DEFAULT_MAX_CHARS);
-            let text = run().await?;
-            let mut out = json!({"text": bounded_text(&text, max)});
-            if mode != "text" {
-                out["notice"] = json!(PAGE_FALLBACK_NOTICE);
-            }
-            Ok(out)
-        }
-        FallbackCommand::Html => run().await,
-        FallbackCommand::Click => {
-            if arg(r, "at").is_array() || arg(r, "button").as_str().unwrap_or("left") != "left" || arg(r, "count").as_u64().unwrap_or(1) != 1 {
-                return Err(format!("{PAGE_FALLBACK_NOTICE} Only a single click by CSS selector is available."));
-            }
-            let target = arg_str(r, "target")?;
-            run().await?;
-            sleep(300).await;
-            let info = tab_info(tab).await?;
-            Ok(json!(format!("clicked {target} — now at {}", info["url"].as_str().unwrap_or(""))))
-        }
-        FallbackCommand::Type => {
-            let target = arg_str(r, "target")?;
-            let text = arg_str(r, "text")?;
-            run().await?;
-            Ok(json!(format!("typed {} characters into {target}", text.chars().count())))
-        }
-        FallbackCommand::Focus => {
-            run().await?;
-            Ok(json!("focused"))
-        }
-        FallbackCommand::Select => {
-            let value = run().await?;
-            Ok(json!(format!("selected {}", value.as_str().unwrap_or(""))))
-        }
+    fn network_activity(&self) -> (usize, f64) {
+        browser_tab(self.0).map(|state| state.data(|data| data.log.net.activity())).unwrap_or_default()
+    }
+
+    fn now(&self) -> f64 {
+        now()
+    }
+
+    async fn pause(&self, ms: i32) {
+        sleep(ms).await;
     }
 }
 
-fn debugger_blocked_by_extension_frame(error: &str) -> bool {
-    error.starts_with(EXTENSION_FRAME_DENIED) || error.split_once(": ").is_some_and(|(_, reason)| reason == EXTENSION_FRAME_DENIED)
-}
-
-async fn wait_for(r: &Request, tab: i64) -> Result<Value, String> {
-    let timeout = arg(r, "timeout_ms").as_f64().unwrap_or(15_000.0);
-    let (expr, what) = match (arg(r, "selector").as_str(), arg(r, "text").as_str()) {
-        (Some(sel), _) => (format!("!!document.querySelector({})", js_str(sel)), format!("`{sel}`")),
-        (None, Some(text)) => (
-            format!("!!(document.body && document.body.innerText.includes({}))", js_str(text)),
-            format!("\"{text}\""),
-        ),
-        _ => return Err("give a selector or --text".into()),
-    };
-    let gone = arg(r, "gone").as_bool().unwrap_or(false);
-    let end = now() + timeout;
-    loop {
-        let result = match eval(tab, &expr).await {
-            Err(e) if debugger_blocked_by_extension_frame(&e) => {
-                let info = tab_info(tab).await?;
-                let url = info["url"].as_str().ok_or("the tab has no page URL")?;
-                main_page_action(tab, url, "probe", &r.args).await.ok()
-            }
-            other => other.ok(),
-        };
-        // Navigation can temporarily destroy the context. An error never
-        // counts as a confirmation that the element is gone.
-        if result.as_ref().and_then(Value::as_bool) == Some(!gone) {
-            return Ok(json!(format!("{what} {}", if gone { "is gone" } else { "is there" })));
-        }
-        if now() > end {
-            return Err(format!("timed out waiting for {what}{}", if gone { " to go away" } else { "" }));
-        }
-        sleep(150).await;
-    }
-}
-
-async fn wait_stable(r: &Request, tab: i64) -> Result<Value, String> {
-    let quiet = arg(r, "quiet_ms").as_f64().unwrap_or(500.0).max(0.0);
-    let end = now() + arg(r, "timeout_ms").as_f64().unwrap_or(15_000.0);
-    loop {
-        match eval(tab, "document.readyState").await {
-            Ok(ready) => {
-                let (pending, last) = with(|s| s.logs.get(&tab).map(|l| l.net.activity()).unwrap_or_default());
-                let idle = now() - last;
-                if ready == "complete" && pending == 0 && idle >= quiet {
-                    return Ok(json!("page is stable"));
-                }
-                if now() >= end {
-                    let state = ready.as_str().unwrap_or("unknown");
-                    return Err(format!("page did not settle before the timeout (document: {state}, pending page requests: {pending}, required quiet: {quiet:.0} ms)"));
-                }
-            }
-            Err(e) if debugger_blocked_by_extension_frame(&e) => {
-                let info = tab_info(tab).await?;
-                let url = info["url"].as_str().ok_or("the tab has no page URL")?;
-                let budget = json!({"quietMs": quiet, "timeoutMs": (end - now()).max(0.0)});
-                match main_page_action(tab, url, "settle", &budget).await {
-                    Ok(_) => return Ok(json!("main page DOM is stable")),
-                    Err(e) => {
-                        let current = tab_info(tab).await?;
-                        if current["url"] == url && current["status"] != "loading" && e != "the web page changed before Hrafn could act" {
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-            Err(e) if e.contains("Execution context was destroyed") || e.contains("Cannot find context") => {}
-            Err(e) => return Err(e),
-        }
-        if now() >= end {
-            return Err("page did not settle before the timeout".into());
-        }
-        sleep(100).await;
-    }
-}
-
-async fn page_command(r: &Request, tab: i64) -> Result<Value, String> {
-    let fallback = FallbackCommand::from_name(&r.cmd);
-    let _click_guard = if matches!(fallback, Some(FallbackCommand::Click)) { Some(ClickGuard::acquire(tab)?) } else { None };
-    if let Some(command) = fallback {
-        // A tab can keep its attachment after another extension adds a frame.
-        // Probe permissions before doing anything that would be unsafe to repeat.
-        match cdp(tab, "Runtime.evaluate", json!({"expression": "true", "returnByValue": true})).await {
-            Err(e) if debugger_blocked_by_extension_frame(&e) => return page_fallback(r, tab, command).await,
-            Err(e) => return Err(e),
-            Ok(_) => {}
-        }
-    }
-    if matches!(r.cmd.as_str(), "navigate" | "back" | "forward" | "reload") {
-        // Attach before loading so the logs cover the whole load. Pages the browser
-        // won't let extensions debug (settings, the web store) still navigate.
-        let _ = attach(tab).await;
-    }
+async fn debugger_page_command(r: &Request, tab: i64) -> Result<Value, String> {
     match r.cmd.as_str() {
-        "navigate" => {
-            let url = arg_str(r, "url")?;
-            call(&["chrome", "tabs"], "update", vec![JsValue::from(tab as f64), to_js(&json!({"url": url}))]).await?;
-            wait_load(tab, 60_000.0).await?;
-            tab_info(tab).await
-        }
-        "back" | "forward" | "reload" => {
-            let m = match r.cmd.as_str() {
+        "navigate" | "back" | "forward" | "reload" => {
+            // Attach before loading so the logs cover the whole load. Pages the browser
+            // won't let extensions debug (settings, the web store) still navigate.
+            let _ = attach(tab).await;
+            let mut args = vec![JsValue::from(tab as f64)];
+            let method = match r.cmd.as_str() {
+                "navigate" => {
+                    let url = arg_str(r, "url")?;
+                    args.push(to_js(&json!({"url": url})));
+                    "update"
+                }
                 "back" => "goBack",
                 "forward" => "goForward",
                 _ => "reload",
             };
-            call(&["chrome", "tabs"], m, vec![JsValue::from(tab as f64)]).await?;
-            wait_load(tab, 60_000.0).await?;
-            tab_info(tab).await
+            let before = browser_tab(tab)?.load_revision();
+            call(&["chrome", "tabs"], method, args).await?;
+            wait_load(tab, Some(before)).await
         }
         "read" => {
             let mode = arg(r, "mode").as_str().unwrap_or("both");
@@ -892,67 +671,14 @@ async fn page_command(r: &Request, tab: i64) -> Result<Value, String> {
             let b = resolve(tab, &arg_str(r, "target")?).await?;
             Ok(cdp(tab, "DOM.getOuterHTML", json!({"backendNodeId": b})).await?["outerHTML"].clone())
         }
-        "click" | "hover" => {
-            let moved = async {
-                let (x, y, what) = point(r, tab, "target", "at").await?;
-                mouse(tab, "mouseMoved", x, y).await?;
-                Ok::<_, String>((x, y, what))
-            }.await;
-            let (x, y, what) = match moved {
-                Err(e) if r.cmd == "click" && debugger_blocked_by_extension_frame(&e) => return page_fallback(r, tab, FallbackCommand::Click).await,
-                other => other?,
-            };
-            let mut verb = "hovering over";
-            if r.cmd == "click" {
-                let button = arg(r, "button").as_str().unwrap_or("left").to_string();
-                let count = arg(r, "count").as_u64().unwrap_or(1).clamp(1, 3) as u32;
-                let mut receipt = None;
-                if button == "left" && count == 1 {
-                    let info = tab_info(tab).await?;
-                    if let Some(url) = info["url"].as_str().filter(|u| u.starts_with("http://") || u.starts_with("https://")) {
-                        let id = with(|s| {
-                            s.click_seq = s.click_seq.wrapping_add(1);
-                            s.click_seq.to_string()
-                        });
-                        let args = json!({"id": id, "x": x, "y": y});
-                        if main_page_action(tab, url, "watchClick", &args).await == Ok(json!(true)) {
-                            receipt = Some((url.to_string(), args));
-                        }
-                    }
-                }
-                let dispatched = async {
-                    for n in 1..=count {
-                        for event in ["mousePressed", "mouseReleased"] {
-                            // A dropped reply does not say whether the button event ran.
-                            // Send each event once and consult the document if the reply is lost.
-                            cdp_raw(tab, "Input.dispatchMouseEvent", mouse_event(event, x, y, &button, n)).await?;
-                        }
-                    }
-                    Ok::<(), String>(())
-                }.await;
-                let confirmed = match receipt {
-                    Some((url, args)) => main_page_action(tab, &url, "clickReceipt", &args).await == Ok(json!(true)),
-                    None => false,
-                };
-                if let Err(e) = dispatched {
-                    if !confirmed {
-                        return Err(format!("click outcome could not be confirmed ({e}). Check the page before retrying."));
-                    }
-                }
-                sleep(300).await;
-                verb = match (button.as_str(), count) {
-                    ("right", _) => "right-clicked",
-                    (_, 2) => "double-clicked",
-                    (_, 3) => "triple-clicked",
-                    _ => "clicked",
-                };
-            }
+        "hover" => {
+            let (_, _, target) = ChromePage(tab).prepare_click(&Click::decode(&r.args)).await?;
             let info = tab_info(tab).await?;
-            Ok(json!(format!("{verb} {what} — now at {}", info["url"].as_str().unwrap_or(""))))
+            Ok(json!(format!("hovering over {target} — now at {}", info["url"].as_str().unwrap_or(""))))
         }
         "drag" => {
-            let (x1, y1, from) = point(r, tab, "from", "from_at").await?;
-            let (x2, y2, to) = point(r, tab, "to", "to_at").await?;
+            let (x1, y1, from) = resolve_point(tab, &TargetPoint::decode(&r.args, "from", "from_at")).await?;
+            let (x2, y2, to) = resolve_point(tab, &TargetPoint::decode(&r.args, "to", "to_at")).await?;
             let steps = arg(r, "steps").as_u64().unwrap_or(12).clamp(1, 200);
             mouse(tab, "mouseMoved", x1, y1).await?;
             mouse_btn(tab, "mousePressed", x1, y1, "left", 1).await?;
@@ -961,13 +687,11 @@ async fn page_command(r: &Request, tab: i64) -> Result<Value, String> {
                 mouse_btn(tab, "mouseMoved", x1 + (x2 - x1) * f, y1 + (y2 - y1) * f, "left", 1).await?;
             }
             mouse_btn(tab, "mouseReleased", x2, y2, "left", 1).await?;
-            sleep(200).await;
             Ok(json!(format!("dragged {from} to {to}")))
         }
-        "wait_for" => wait_for(r, tab).await,
         "diff" => {
             let tree = read_tree(tab, None, usize::MAX).await?.tree;
-            let before = with(|s| s.last_tree.insert(tab, tree.clone()));
+            let before = browser_tab(tab)?.data(|data| data.last_tree.replace(tree.clone()));
             let Some(before) = before else {
                 return Ok(json!("(first read of this tab; run diff again after the page changes)"));
             };
@@ -1017,90 +741,27 @@ async fn page_command(r: &Request, tab: i64) -> Result<Value, String> {
                 Ok(json!(format!("removed {n} style(s)")))
             }
         },
-        "headers" => {
-            attach(tab).await?;
-            let msg = with(|s| {
-                let h = s.headers.entry(tab).or_default();
-                match arg(r, "action").as_str().unwrap_or("list") {
-                    "add" => {
-                        let (Some(n), Some(v)) = (arg(r, "name").as_str(), arg(r, "value").as_str()) else {
-                            return Err("usage: headers add <name> <value>".to_string());
-                        };
-                        h.insert(n.to_string(), json!(v));
-                        Ok(format!("every request from this tab now sends {n}"))
-                    }
-                    "remove" => {
-                        let n = arg(r, "name").as_str().unwrap_or("");
-                        Ok(if h.remove(n).is_some() { format!("removed {n}") } else { format!("{n} was not set") })
-                    }
-                    "clear" => {
-                        h.clear();
-                        Ok("cleared extra headers".into())
-                    }
-                    _ => Ok(if h.is_empty() {
-                        "no extra headers".into()
-                    } else {
-                        h.iter().map(|(k, v)| format!("{k}: {}", v.as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n")
-                    }),
-                }
-            })?;
-            apply_tab_settings(tab).await?;
-            Ok(json!(msg))
-        }
-        "override" => {
-            attach(tab).await?;
-            let msg = with(|s| {
-                let list = s.overrides.entry(tab).or_default();
-                match arg(r, "action").as_str().unwrap_or("list") {
-                    "add" => {
-                        let pattern = arg(r, "pattern").as_str().unwrap_or("").to_string();
-                        if pattern.is_empty() {
-                            return Err("give a URL pattern, e.g. '*/api/items*'".to_string());
-                        }
-                        let status = arg(r, "status").as_u64().unwrap_or(200);
-                        if !(100..=599).contains(&status) {
-                            return Err("status must be an HTTP status code from 100 to 599".into());
-                        }
-                        list.retain(|o| o.pattern != pattern);
-                        list.push(Override {
-                            pattern: pattern.clone(),
-                            status: status as u16,
-                            content_type: arg(r, "content_type").as_str().unwrap_or("application/json").to_string(),
-                            body: arg(r, "body").as_str().unwrap_or("").to_string(),
-                        });
-                        Ok(format!("requests matching {pattern} now get the fake response"))
-                    }
-                    "clear" => {
-                        list.clear();
-                        Ok("removed all overrides".into())
-                    }
-                    _ => Ok(if list.is_empty() {
-                        "no overrides".into()
-                    } else {
-                        list.iter().map(|o| format!("{}  -> {} {} ({} bytes)", o.pattern, o.status, o.content_type, o.body.len())).collect::<Vec<_>>().join("\n")
-                    }),
-                }
-            })?;
-            apply_tab_settings(tab).await?;
-            Ok(json!(msg))
+        "headers" | "override" => {
+            let message = browser_tab(tab)?.http_command(&ChromeDebugger(tab), r).await?;
+            Ok(json!(message))
         }
         "record" => match arg(r, "action").as_str().unwrap_or("status") {
             "start" => {
                 attach(tab).await?;
                 let url = tab_info(tab).await?["url"].as_str().unwrap_or("").to_string();
-                with(|s| s.recordings.insert(tab, Recording { start_url: url.clone(), ..Default::default() }));
+                browser_tab(tab)?.data(|data| data.recording = Some(Recording { start_url: url.clone(), ..Default::default() }));
                 install_recorder(tab).await?;
                 Ok(json!(format!("recording tab {tab} from {url}; stop with: hrafn record stop [plan-file]")))
             }
             "stop" => {
-                let rec = with(|s| s.recordings.remove(&tab)).ok_or("this tab is not being recorded")?;
+                let rec = browser_tab(tab)?.data(|data| data.recording.take()).ok_or("this tab is not being recorded")?;
                 if let Some(id) = &rec.script_id {
                     let _ = cdp_raw(tab, "Page.removeScriptToEvaluateOnNewDocument", json!({"identifier": id})).await;
                 }
                 let _ = cdp_raw(tab, "Runtime.removeBinding", json!({"name": "__hrafnRecord"})).await;
                 Ok(json!({"start_url": rec.start_url, "steps": rec.steps}))
             }
-            _ => Ok(json!(match with(|s| s.recordings.get(&tab).map(|r| r.steps.len())) {
+            _ => Ok(json!(match browser_tab(tab)?.data(|data| data.recording.as_ref().map(|r| r.steps.len())) {
                 Some(n) => format!("recording tab {tab}: {n} step(s) so far"),
                 None => "not recording".to_string(),
             })),
@@ -1169,7 +830,6 @@ async fn page_command(r: &Request, tab: i64) -> Result<Value, String> {
             cdp(tab, "Input.dispatchKeyEvent", down).await?;
             cdp(tab, "Input.dispatchKeyEvent", json!({"type": "keyUp", "key": k.key, "code": k.code,
                 "windowsVirtualKeyCode": k.vk, "nativeVirtualKeyCode": k.vk, "modifiers": k.modifiers})).await?;
-            sleep(100).await;
             Ok(json!(format!("pressed {}", arg_str(r, "combo")?)))
         }
         "scroll" => {
@@ -1185,11 +845,31 @@ async fn page_command(r: &Request, tab: i64) -> Result<Value, String> {
                     cdp(tab, "Input.dispatchMouseEvent", json!({"type": "mouseWheel", "x": w / 2.0, "y": h / 2.0, "deltaX": 0, "deltaY": dy})).await?
                 }
             };
-            sleep(250).await;
-            let y = eval(tab, "Math.round(window.scrollY)").await?;
+            let settle_until = now() + 250.0;
+            let goal = match dir {
+                "top" => Some(0.0),
+                "bottom" => cdp(tab, "Page.getLayoutMetrics", json!({})).await.ok().and_then(|layout| {
+                    let height = layout["cssContentSize"]["height"].as_f64()?;
+                    let viewport = layout["cssLayoutViewport"]["clientHeight"].as_f64()?;
+                    Some((height - viewport).max(0.0).round())
+                }),
+                _ => None,
+            };
+            let scroll_y = || eval(tab, "Math.round(window.scrollY)");
+            if let Some(goal) = goal {
+                let y = scroll_y().await?;
+                if y.as_f64() == Some(goal) {
+                    return Ok(json!(format!("scrolled {dir} (y={y})")));
+                }
+            }
+            // Give any still-moving scroll the remaining time to settle.
+            let remaining = (settle_until - now()).ceil() as i32;
+            if remaining > 0 {
+                sleep(remaining).await;
+            }
+            let y = scroll_y().await?;
             Ok(json!(format!("scrolled {dir} (y={y})")))
         }
-        "wait_stable" => wait_stable(r, tab).await,
         "screenshot" => {
             // A hidden tab never paints, so bring it to the front first.
             call(&["chrome", "tabs"], "update", vec![JsValue::from(tab as f64), to_js(&json!({"active": true}))]).await?;
@@ -1238,8 +918,8 @@ async fn page_command(r: &Request, tab: i64) -> Result<Value, String> {
             let limit = arg(r, "limit").as_u64().unwrap_or(50) as usize;
             let filter = arg(r, "filter").as_str().map(str::to_lowercase);
             let clear = arg(r, "clear").as_bool().unwrap_or(false) || arg(r, "action") == "clear";
-            Ok(with(|s| {
-                let log = s.logs.entry(tab).or_default();
+            Ok(browser_tab(tab)?.data(|data| {
+                let log = &mut data.log;
                 let q = match r.cmd.as_str() {
                     "console" => &mut log.console,
                     "sse" => &mut log.sse,

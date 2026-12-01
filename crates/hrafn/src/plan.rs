@@ -8,7 +8,10 @@
 //! keys Enter
 //! ```
 
+use crate::cli::{build, call};
+use hrafn_proto::command::{Click, WaitStable};
 use serde_json::Value;
+use std::time::Duration;
 
 /// Split one line into words. A pair of single quotes at word boundaries preserves literal text.
 /// Other apostrophes are literal. Inside double quotes, `\"`, `\\`,
@@ -118,6 +121,95 @@ pub fn from_steps(start_url: &str, steps: &[Value]) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Commands after which a replay waits for the page to settle.
+const SETTLE_AFTER: [&str; 11] = [
+    "open", "navigate", "back", "forward", "reload", Click::NAME, "type", "select", "keys", "drag", "switch",
+];
+
+pub(crate) enum StepOutcome {
+    Applied(String),
+    InvalidSyntax(String),
+    Failed(String),
+}
+
+#[derive(Default)]
+pub(crate) struct ReplaySummary {
+    pub(crate) passed: usize,
+    pub(crate) failed: usize,
+}
+
+/// Run a plan line by line, reporting each outcome before deciding whether to continue.
+pub(crate) fn replay(
+    text: &str,
+    mut tab: Option<i64>,
+    keep_going: bool,
+    mut report: impl FnMut(usize, &str, StepOutcome),
+) -> ReplaySummary {
+    let mut summary = ReplaySummary::default();
+    for (index, line) in text.lines().enumerate() {
+        let outcome = match split(line) {
+            Ok(Some(words)) => match apply_step(&words, &mut tab) {
+                Ok(message) => StepOutcome::Applied(message),
+                Err(error) => StepOutcome::Failed(error),
+            },
+            Ok(None) => continue,
+            Err(error) => StepOutcome::InvalidSyntax(error),
+        };
+        let applied = matches!(outcome, StepOutcome::Applied(_));
+        if applied {
+            summary.passed += 1;
+        } else {
+            summary.failed += 1;
+        }
+        report(index + 1, line, outcome);
+        if !applied && !keep_going {
+            break;
+        }
+    }
+    summary
+}
+
+fn apply_step(words: &[String], tab: &mut Option<i64>) -> Result<String, String> {
+    let cmd = words[0].as_str();
+    let args = &words[1..];
+    if cmd == "wait" {
+        let ms = args.first().and_then(|m| m.parse::<u64>().ok()).ok_or("usage: wait <ms>")?;
+        std::thread::sleep(Duration::from_millis(ms));
+        return Ok(format!("waited {ms} ms"));
+    }
+    if ["run", "doctor", "help", "screenshot"].contains(&cmd) {
+        return Err(format!("`{cmd}` can't be used inside a plan"));
+    }
+
+    let (name, args) = build(cmd, args)?;
+    let closed_tab = args["id"].as_i64().or(*tab);
+    let response = call(&name, args, *tab)?;
+    if !response.ok {
+        return Err(response.error.unwrap_or_else(|| "failed".into()));
+    }
+    match name.as_str() {
+        "open" | "switch" => *tab = response.result["id"].as_i64(),
+        "close" if closed_tab == *tab => *tab = None,
+        _ => {}
+    }
+    if SETTLE_AFTER.contains(&name.as_str()) {
+        let settled = call(WaitStable::NAME, WaitStable::args(Some(300), Some(8000)), *tab).and_then(|response| {
+            if response.ok {
+                Ok(())
+            } else {
+                Err(response.error.unwrap_or_else(|| "wait failed".into()))
+            }
+        });
+        settled.map_err(|error| format!("action completed, but the page did not settle: {error}"))?;
+    }
+
+    Ok(match response.result {
+        Value::String(text) => text,
+        Value::Object(fields) if fields.contains_key("title") => fields["title"].as_str().unwrap_or("").to_owned(),
+        _ => "ok".into(),
+    })
 }
 
 #[cfg(test)]

@@ -1,0 +1,270 @@
+//! Measure real CLI round trips and assert the effects against local fixtures.
+
+use super::{Ctx, run_with_fixture};
+use serde_json::Value;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+const HELP: &str = "usage: cargo xtask bench [--samples N]";
+
+pub(super) fn run(mut args: impl Iterator<Item = String>) -> i32 {
+    let samples = match args.next().as_deref() {
+        None => 5,
+        Some("--help" | "-h") => {
+            println!("{HELP}");
+            return 0;
+        }
+        Some("--samples") => {
+            let samples = args.next().and_then(|n| n.parse::<usize>().ok());
+            let Some(samples) = samples.filter(|&n| n > 0 && args.next().is_none()) else {
+                eprintln!("{HELP}\nN must be a positive integer");
+                return 2;
+            };
+            samples
+        }
+        Some(_) => {
+            eprintln!("{HELP}");
+            return 2;
+        }
+    };
+    run_with_fixture(true, |c, site, session| {
+        match benchmark(c, site, session.path(), samples) {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("benchmark failed: {error}");
+                1
+            }
+        }
+    })
+}
+
+fn benchmark(c: &Ctx<'_>, site: &str, work: &Path, samples: usize) -> Result<(), String> {
+    let home = format!("{site}/");
+    let reload = format!("{site}/reload-fixture");
+    let fallback = format!("{site}/extension-frame");
+    command(c, &["status"])?;
+    println!(
+        "Median CLI round-trip time ({} verified samples per action)",
+        samples
+    );
+
+    measure("Status", samples, |_| {
+        let (elapsed, out) = command(c, &["status"])?;
+        expect(
+            Value::is_object(&parse(&out)?),
+            "status returned a browser response",
+        )?;
+        Ok(elapsed)
+    })?;
+    measure("Open a blank tab", samples, |_| {
+        let (elapsed, out) = command(c, &["open", "about:blank"])?;
+        ready(&out, "about:blank", None)?;
+        command(c, &["tab", "close"])?;
+        Ok(elapsed)
+    })?;
+
+    open(c, &home, "Hrafn test page")?;
+    measure("Navigate to a local page", samples, |sample| {
+        let url = format!("{site}/two?sample={sample}");
+        let (elapsed, out) = command(c, &["navigate", &url])?;
+        ready(&out, &url, Some("Page two"))?;
+        Ok(elapsed)
+    })?;
+    ready(
+        &command(c, &["navigate", &reload])?.1,
+        &reload,
+        Some("Load 1"),
+    )?;
+    measure("Reload the same URL", samples, |sample| {
+        let (elapsed, out) = command(c, &["reload"])?;
+        ready(&out, &reload, Some(&format!("Load {}", sample + 2)))?;
+        Ok(elapsed)
+    })?;
+    ready(
+        &command(c, &["navigate", &home])?.1,
+        &home,
+        Some("Hrafn test page"),
+    )?;
+
+    measure("Click a local button", samples, |_| {
+        reset_output(c)?;
+        let (elapsed, out) = command(c, &["click", "#go"])?;
+        expect(out.starts_with("clicked #go"), "click acknowledged")?;
+        expect_text(c, "#out", "clicked")?;
+        Ok(elapsed)
+    })?;
+    measure("Submit a local form with Enter", samples, |sample| {
+        let text = format!("bench-{sample}");
+        command(c, &["type", "#q", &text])?;
+        let (elapsed, _) = command(c, &["keys", "Enter"])?;
+        let (_, title) = command(c, &["eval", "document.title"])?;
+        expect(
+            title == format!("submitted:{text}"),
+            "Enter submitted the form",
+        )?;
+        Ok(elapsed)
+    })?;
+    measure("Drag across the local page", samples, |sample| {
+        let url = format!("{home}?drag={sample}");
+        ready(
+            &command(c, &["navigate", &url])?.1,
+            &url,
+            Some("Hrafn test page"),
+        )?;
+        command(c, &["scroll", "top"])?;
+        let (elapsed, _) = command(c, &["drag", "#src", "#dst"])?;
+        expect_text(c, "#dst", "dropped")?;
+        Ok(elapsed)
+    })?;
+    measure("Instant scroll to bottom", samples, |_| {
+        command(c, &["scroll", "top"])?;
+        let (elapsed, out) = command(c, &["scroll", "bottom"])?;
+        let y = out
+            .rsplit_once("y=")
+            .and_then(|(_, y)| y.strip_suffix(')'))
+            .and_then(|y| y.parse::<u64>().ok());
+        let (_, offsets) = command(c, &[
+            "eval",
+            "[Math.round(window.scrollY), document.scrollingElement.scrollHeight - document.scrollingElement.clientHeight]",
+        ])?;
+        let offsets = parse(&offsets)?;
+        let observed = offsets[0].as_u64();
+        let bottom = offsets[1].as_u64();
+        expect(
+            bottom.is_some_and(|bottom| bottom > 0 && observed == Some(bottom)),
+            "the page reached its maximum scroll offset",
+        )?;
+        expect(
+            observed == y,
+            "reported scroll position matches the browser",
+        )?;
+        Ok(elapsed)
+    })?;
+
+    let plan = work.join("bench.plan");
+    std::fs::write(&plan, "click #go\n").map_err(|e| format!("write fixture plan: {e}"))?;
+    let plan = plan.to_str().ok_or("fixture plan path is not UTF-8")?;
+    measure("Replay one click on a quiet page", samples, |_| {
+        reset_output(c)?;
+        let (elapsed, out) = command(c, &["run", plan, "--quiet"])?;
+        expect(out == "1 passed, 0 failed", "replay completed its click")?;
+        expect_text(c, "#out", "clicked")?;
+        Ok(elapsed)
+    })?;
+
+    open(c, &fallback, "Hrafn test page")?;
+    command(
+        c,
+        &[
+            "wait-for",
+            "--text",
+            "Extension frame loaded",
+            "--timeout",
+            "2500",
+        ],
+    )?;
+    measure("Main-page fallback click", samples, |sample| {
+        let input = format!("fixture input {sample}");
+        command(c, &["type", "#q", &input])?;
+        expect_text(
+            c,
+            "#out",
+            &format!("field received {} characters", input.len()),
+        )?;
+        let (elapsed, out) = command(c, &["click", "#go"])?;
+        expect(
+            out.starts_with("clicked #go"),
+            "fallback click acknowledged",
+        )?;
+        expect_text(c, "#out", "clicked")?;
+        Ok(elapsed)
+    })?;
+    Ok(())
+}
+
+fn measure(
+    label: &str,
+    samples: usize,
+    mut sample: impl FnMut(usize) -> Result<Duration, String>,
+) -> Result<(), String> {
+    let mut times = (0..samples)
+        .map(|i| sample(i).map_err(|e| format!("{label}, sample {}: {e}", i + 1)))
+        .collect::<Result<Vec<_>, _>>()?;
+    times.sort_unstable();
+    let left = times[(samples - 1) / 2];
+    let right = times[samples / 2];
+    let median = left + (right - left) / 2;
+    let millis = |duration: Duration| duration.as_secs_f64() * 1000.0;
+    println!(
+        "{label:<32} {:>7.1} ms ({:.1}–{:.1} ms)",
+        millis(median),
+        millis(times[0]),
+        millis(times[samples - 1]),
+    );
+    Ok(())
+}
+
+fn command(c: &Ctx<'_>, args: &[&str]) -> Result<(Duration, String), String> {
+    let start = Instant::now();
+    let (ok, stdout, stderr) = c.h(args);
+    let elapsed = start.elapsed();
+    if ok {
+        Ok((elapsed, stdout.trim().to_owned()))
+    } else {
+        Err(format!(
+            "hrafn {} failed: {}",
+            args.join(" "),
+            stderr.trim()
+        ))
+    }
+}
+
+fn parse(output: &str) -> Result<Value, String> {
+    serde_json::from_str(output).map_err(|e| format!("expected a JSON browser response: {e}"))
+}
+
+fn open(c: &Ctx<'_>, url: &str, title: &str) -> Result<(), String> {
+    ready(&command(c, &["open", url])?.1, url, Some(title))
+}
+
+fn ready(output: &str, url: &str, title: Option<&str>) -> Result<(), String> {
+    let tab = parse(output)?;
+    expect(
+        tab["status"] == "complete" && tab["url"] == url,
+        "expected URL finished loading",
+    )?;
+    if let Some(title) = title {
+        expect(
+            tab["title"] == title,
+            &format!("loaded document has title {title:?}"),
+        )?;
+    }
+    Ok(())
+}
+
+fn reset_output(c: &Ctx<'_>) -> Result<(), String> {
+    command(
+        c,
+        &[
+            "eval",
+            "document.getElementById('out').textContent = 'waiting'",
+        ],
+    )?;
+    Ok(())
+}
+
+fn expect_text(c: &Ctx<'_>, selector: &str, expected: &str) -> Result<(), String> {
+    let (_, text) = command(c, &["read", selector, "--text-only"])?;
+    expect(
+        text == expected,
+        &format!("{selector} contains {expected:?}"),
+    )
+}
+
+fn expect(condition: bool, description: &str) -> Result<(), String> {
+    if condition {
+        Ok(())
+    } else {
+        Err(description.into())
+    }
+}

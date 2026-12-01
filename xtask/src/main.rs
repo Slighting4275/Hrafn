@@ -6,11 +6,13 @@
 //!   e2e      end-to-end test in a throwaway headless Brave (your browser is untouched),
 //!            sandboxed exactly like your Brave (needs the system host installed);
 //!            `e2e --unsandboxed` runs Brave without its firejail wrapper
+//!   bench    time verified CLI commands in a throwaway headless Brave
 
 mod e2e;
 
 use base64::Engine;
 use sha2::{Digest, Sha256};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -68,12 +70,45 @@ pub fn host_binary() -> PathBuf {
     root().join("target/release/hrafn-host")
 }
 
+fn source_digest() -> io::Result<String> {
+    fn collect(directory: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                collect(&entry.path(), files)?;
+            } else if kind.is_file() {
+                files.push(entry.path());
+            }
+        }
+        Ok(())
+    }
+
+    let root = root();
+    let mut files: Vec<_> = [".cargo/config.toml", "Cargo.toml", "Cargo.lock",
+        "extension/background.js", "extension/page.js", "extension/key.pub.b64", "xtask/Cargo.toml"]
+        .into_iter().map(|path| root.join(path)).collect();
+    for directory in ["crates", "xtask/src"] {
+        collect(&root.join(directory), &mut files)?;
+    }
+    files.sort();
+
+    let mut digest = Sha256::new();
+    for path in files {
+        let name = path.strip_prefix(&root).expect("source path under workspace");
+        digest.update(name.as_os_str().as_encoded_bytes());
+        digest.update([0]);
+        digest.update(Sha256::digest(std::fs::read(path)?));
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
 pub fn build() {
     let root = root();
-    run(Command::new("cargo").current_dir(&root).args(["build", "--release", "-p", "hrafn"]));
+    run(Command::new("cargo").current_dir(&root).args(["build", "--locked", "--release", "-p", "hrafn"]));
     run(Command::new("cargo")
         .current_dir(&root)
-        .args(["build", "--release", "-p", "hrafn-ext", "--target", "wasm32-unknown-unknown"]));
+        .args(["build", "--locked", "--release", "-p", "hrafn-ext", "--target", "wasm32-unknown-unknown"]));
     let dist = dist();
     let _ = std::fs::remove_dir_all(&dist);
     std::fs::create_dir_all(&dist).unwrap();
@@ -192,9 +227,16 @@ fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("build") => build(),
         Some("install") => install(),
-        Some("e2e") => e2e::run(std::env::args().any(|a| a == "--unsandboxed")),
+        Some("e2e") => {
+            let code = e2e::run(std::env::args().any(|a| a == "--unsandboxed"));
+            std::process::exit(code);
+        }
+        Some("bench") => {
+            let code = e2e::benchmark(std::env::args().skip(2));
+            std::process::exit(code);
+        }
         Some("id") => println!("{}", extension_id()),
-        _ => eprintln!("usage: cargo xtask <build|install|e2e|id>"),
+        _ => eprintln!("usage: cargo xtask <build|install|e2e|bench|id>"),
     }
 }
 

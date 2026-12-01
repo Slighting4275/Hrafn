@@ -2,10 +2,19 @@
 //! the built extension, starts the real `hrafn` host, and every CLI command is run
 //! against a small local test site. The user's own browser and profile are untouched.
 
+mod bench;
+mod interrupt;
+mod session;
+
+use self::interrupt::Interrupt;
+
+use self::session::BrowserSession;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 const PAGE_ONE: &str = r#"<!doctype html><html lang="en"><head><title>Hrafn test page</title></head><body>
 <h1>Hrafn test</h1>
@@ -120,11 +129,28 @@ const FAKE_GOOGLE_SLIDES: &str = r##"<!doctype html><html><head><title>Test Deck
 
 const PAGE_TWO: &str =r#"<!doctype html><html><head><title>Page two</title></head><body><h1>Page two</h1></body></html>"#;
 
-fn serve() -> String {
-    let server = tiny_http::Server::http("127.0.0.1:0").expect("test server");
-    let addr = format!("http://{}", server.server_addr().to_ip().unwrap());
-    std::thread::spawn(move || {
-        for req in server.incoming_requests() {
+struct TestSite {
+    url: String,
+    server: Arc<tiny_http::Server>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for TestSite {
+    fn drop(&mut self) {
+        self.server.unblock();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn serve() -> TestSite {
+    let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("test server"));
+    let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+    let listener = server.clone();
+    let thread = std::thread::spawn(move || {
+        let mut reload_count = 0;
+        for req in listener.incoming_requests() {
             let html = |b: &str| {
                 tiny_http::Response::from_string(b)
                     .with_header("Content-Type: text/html; charset=utf-8".parse::<tiny_http::Header>().unwrap())
@@ -162,6 +188,11 @@ fn serve() -> String {
                 "/" => html(PAGE_ONE),
                 "/extension-frame" => html(PAGE_ONE),
                 "/two" => html(PAGE_TWO),
+                "/reload-fixture" => {
+                    reload_count += 1;
+                    let content = PAGE_TWO.replace("<title>Page two</title>", &format!("<title>Load {reload_count}</title>"));
+                    html(&content).with_header("Cache-Control: no-store".parse::<tiny_http::Header>().unwrap())
+                }
                 "/redirect-start" => html(r#"<!doctype html><a id="redirect" href="/redirect">Go to page two</a>"#),
                 "/redirect" => html("").with_status_code(302).with_header("Location: /redirect-last".parse::<tiny_http::Header>().unwrap()),
                 "/redirect-last" => html("").with_status_code(307).with_header("Location: /two".parse::<tiny_http::Header>().unwrap()),
@@ -190,21 +221,21 @@ fn serve() -> String {
             let _ = req.respond(resp);
         }
     });
-    addr
+    TestSite { url, server, thread: Some(thread) }
 }
 
-struct Ctx {
+struct Ctx<'a> {
+    cli: PathBuf,
     sock: PathBuf,
     failures: Vec<String>,
+    interrupt: &'a Interrupt,
 }
 
-impl Ctx {
+impl Ctx<'_> {
     fn h(&self, args: &[&str]) -> (bool, String, String) {
-        let out = Command::new(crate::cli_binary())
-            .args(args)
-            .env("HRAFN_SOCKET", &self.sock)
-            .output()
-            .expect("run hrafn");
+        let out = self.interrupt.output(
+            Command::new(&self.cli).args(args).env("HRAFN_SOCKET", &self.sock),
+        ).expect("run hrafn");
         (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
     }
 
@@ -219,27 +250,6 @@ impl Ctx {
         }
         out
     }
-}
-
-fn launch(brave: &str, profile: &Path, ext: &Path, fixture: &Path, sock: &Path) -> Child {
-    let extensions = format!("{},{}", ext.display(), fixture.display());
-    Command::new(brave)
-        .arg(format!("--user-data-dir={}", profile.display()))
-        .arg(format!("--load-extension={extensions}"))
-        .arg(format!("--disable-extensions-except={extensions}"))
-        .args([
-            "--headless=new",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-features=DisableLoadExtensionCommandLineSwitch",
-            "--window-size=1280,900",
-            "about:blank",
-        ])
-        .env("HRAFN_SOCKET", sock)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start Brave (set BRAVE_BIN if it is not on PATH)")
 }
 
 fn extension_frame_fixture(dir: &Path) {
@@ -296,43 +306,20 @@ fn extension_frame_fixture(dir: &Path) {
     std::fs::write(dir.join("frame.html"), "<!doctype html><p>Private fixture frame content</p>").unwrap();
 }
 
-/// Brave reads native host files from its standard folder even when started with
-/// `--user-data-dir`, so the test registers its host there and this guard puts
-/// back whatever was there before (also when the test panics).
-struct HostRegistration {
-    file: PathBuf,
-    previous: Option<Vec<u8>>,
-}
-
-impl HostRegistration {
-    fn install(home: &Path, program: &Path) -> Self {
-        let dir = home.join(".config/BraveSoftware/Brave-Browser/NativeMessagingHosts");
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("com.hrafn.host.json");
-        let previous = std::fs::read(&file).ok();
-        std::fs::write(&file, crate::host_manifest(program)).unwrap();
-        Self { file, previous }
-    }
-}
-
-impl Drop for HostRegistration {
-    fn drop(&mut self) {
-        match &self.previous {
-            Some(bytes) => {
-                let _ = std::fs::write(&self.file, bytes);
-            }
-            None => {
-                let _ = std::fs::remove_file(&self.file);
-            }
+fn run_with_fixture(
+    unsandboxed: bool,
+    run: impl FnOnce(&mut Ctx<'_>, &str, &mut BrowserSession) -> i32,
+) -> i32 {
+    let source = match crate::source_digest() {
+        Ok(source) => source,
+        Err(error) => {
+            eprintln!("read browser test build inputs: {error}");
+            return 2;
         }
-    }
-}
-
-pub fn run(unsandboxed: bool) {
+    };
     crate::build();
-    // Sandboxed mode runs Brave through its firejail wrapper, exactly like the user's
-    // browser, so the host must be the installed system copy. Unsandboxed mode runs
-    // the Brave binary directly with a host copy in the test folder.
+    // Sandboxed runs use the installed host. Direct runs copy each freshly
+    // built artifact into the private work directory.
     let (brave, program) = if unsandboxed {
         let b = std::env::var("BRAVE_BIN").unwrap_or_else(|_| "/opt/brave-bin/brave".into());
         (b, None)
@@ -343,51 +330,73 @@ pub fn run(unsandboxed: bool) {
                 crate::SYSTEM_HOST,
                 crate::sudo_install_command()
             );
-            std::process::exit(2);
+            return 2;
         }
         (std::env::var("BRAVE_BIN").unwrap_or_else(|_| "brave".into()), Some(PathBuf::from(crate::SYSTEM_HOST)))
     };
     eprintln!("browser: {brave} ({})", if unsandboxed { "unsandboxed" } else { "sandboxed like your Brave" });
-    // Profile, extension copy and socket live under Brave's config folder, the place
-    // a sandboxed Brave can see and write. Removed afterwards.
-    let home = PathBuf::from(std::env::var("HOME").unwrap());
-    let work = home.join(".config/BraveSoftware/hrafn-e2e");
-    let _ = std::fs::remove_dir_all(&work);
-    let profile = work.join("profile");
-    std::fs::create_dir_all(&profile).unwrap();
-    let program = program.unwrap_or_else(|| {
-        let p = work.join("hrafn-host");
-        crate::install_program(&crate::host_binary(), &p);
-        p
-    });
-    let _registration = HostRegistration::install(&home, &program);
-    let ext = work.join("ext");
-    crate::copy_extension(&crate::dist(), &ext).unwrap();
-    let sock = work.join("hrafn.sock");
-    let site = serve();
-    let fixture = work.join("extension-frame-fixture");
-    extension_frame_fixture(&fixture);
-
-    let mut brave = launch(&brave, &profile, &ext, &fixture, &sock);
-    let start = Instant::now();
-    while !sock.exists() && start.elapsed() < Duration::from_secs(30) {
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    let mut c = Ctx { sock: sock.clone(), failures: Vec::new() };
-    if !sock.exists() {
-        let _ = brave.kill();
-        let mut err = String::new();
-        if let Some(mut e) = brave.stderr.take() {
-            use std::io::Read;
-            let _ = e.read_to_string(&mut err);
+    Interrupt::run(|interrupt| {
+        let site = serve();
+        let base = crate::home().join(".config/BraveSoftware");
+        let mut session = match BrowserSession::start(&base, &brave, program.as_deref(), Duration::from_secs(30), interrupt) {
+            Ok(session) => session,
+            Err(error) => {
+                eprintln!("{error}");
+                return 2;
+            }
+        };
+        match crate::source_digest() {
+            Ok(current) if current == source => eprintln!("fixture source SHA-256 {source}"),
+            Ok(_) => {
+                eprintln!("source changed while preparing the browser fixture. Run the command again for the new source.");
+                return 2;
+            }
+            Err(error) => {
+                eprintln!("verify browser test build inputs: {error}");
+                return 2;
+            }
         }
-        let log = std::fs::read_to_string(sock.with_extension("log")).unwrap_or_default();
-        let _ = std::fs::remove_dir_all(&work);
-        panic!("the browser never started the host.\nhost log:\n{log}\nbrowser stderr (tail):\n{}", tail(&err, 30));
-    }
-    eprintln!("host connected after {:?}", start.elapsed());
+        let mut c = Ctx { cli: session.cli(), sock: session.socket(), failures: Vec::new(), interrupt };
+        run(&mut c, &site.url, &mut session)
+    })
+}
 
+pub fn run(unsandboxed: bool) -> i32 {
+    run_with_fixture(unsandboxed, run_suite)
+}
+
+pub fn benchmark(args: impl Iterator<Item = String>) -> i32 {
+    bench::run(args)
+}
+
+fn run_suite(c: &mut Ctx<'_>, site: &str, session: &mut BrowserSession) -> i32 {
     c.check("status", &["status"], |o| o.contains("\"extension\"") && o.contains("Chrome/"));
+    page_commands(c, site, session.path());
+    plan_replay(c, site, session.path());
+    extension_frame_commands(c, site, session.path());
+    site_adapters(c, site, session.path());
+
+    session.stop();
+    // Give the host a moment to notice the browser is gone and remove its socket.
+    std::thread::sleep(Duration::from_millis(500));
+    let (ok, _, err) = c.h(&["status"]);
+    if !ok && err.contains("isn't connected") {
+        eprintln!("PASS clear message when the browser is gone");
+    } else {
+        eprintln!("FAIL message when the browser is gone: {err}");
+        c.failures.push("disconnected message".into());
+    }
+
+    if c.failures.is_empty() {
+        eprintln!("\nALL E2E CHECKS PASSED");
+        0
+    } else {
+        eprintln!("\n{} FAILED: {}", c.failures.len(), c.failures.join(", "));
+        1
+    }
+}
+
+fn page_commands(c: &mut Ctx<'_>, site: &str, work: &Path) {
     c.check("open the redirect fixture", &["open", &format!("{site}/redirect-start")], |_| true);
     c.check("click through two redirects", &["click", "#redirect"], |o| o.contains("clicked #redirect"));
     c.check("the redirected document has loaded", &["wait-for", "--text", "Page two", "--timeout", "2500"], |o| o.contains("is there"));
@@ -397,9 +406,16 @@ pub fn run(unsandboxed: bool) {
             && o.lines().any(|l| l.contains("307") && l.ends_with("/redirect-last"))
     });
     c.check("close the redirect fixture", &["tab", "close"], |o| o.contains("closed tab"));
+    c.check("open the counted reload fixture", &["open", &format!("{site}/reload-fixture")], |o| o.contains("Load 1"));
+    c.check("reload returns the new document at the same URL", &["reload"], |o| {
+        o.contains("Load 2") && o.contains("\"status\": \"complete\"")
+    });
+    c.check("close the reload fixture", &["tab", "close"], |o| o.contains("closed tab"));
+    refs_after_detached_navigation(c, site);
     let url = format!("{site}/");
     let opened = c.check("open", &["open", &url], |o| o.contains("Hrafn test page"));
-    let test_tab = serde_json::from_str::<serde_json::Value>(&opened).ok().and_then(|v| v["id"].as_i64()).unwrap_or(0).to_string();
+    let main_tab = serde_json::from_str::<serde_json::Value>(&opened).unwrap_or_default()["id"]
+        .as_i64().unwrap_or_default().to_string();
     c.check("tabs lists the current tab", &["tabs"], |o| o.lines().any(|l| l.starts_with('*') && l.contains("Hrafn test page")));
     c.check("network log covers the first load", &["net", "log"], |o| o.contains("/api/data") && o.contains(&format!("{site}/")));
     c.check("reload", &["reload"], |o| o.contains("Hrafn test page"));
@@ -472,12 +488,20 @@ pub fn run(unsandboxed: bool) {
     c.check("style gone", &["eval", "getComputedStyle(document.getElementById('out')).color"], |o| o.trim() != "rgb(255, 0, 0)");
     c.check("headers add", &["headers", "add", "X-Hrafn-Test", "raven"], |o| o.contains("X-Hrafn-Test"));
     c.check("header is sent", &["eval", "fetch('/api/echo').then(r => r.json()).then(j => j.header)"], |o| o.trim() == "raven");
+    c.check("detach with a configured header", &["detach"], |o| o.contains("stopped debugging"));
+    c.check("reattach restores the configured header", &["eval", "fetch('/api/echo').then(r => r.json()).then(j => j.header)"], |o| o.trim() == "raven");
     c.check("headers clear", &["headers", "clear"], |_| true);
     c.check("header no longer sent", &["eval", "fetch('/api/echo').then(r => r.json()).then(j => j.header)"], |o| o.trim().is_empty());
     c.check("override add", &["override", "add", "*/api/data", "--status", "201", "--body", r#"{"n":7}"#], |o| o.contains("fake response"));
     c.check("override answers", &["eval", "fetch('/api/data').then(async r => r.status + ' ' + await r.text())"], |o| o.trim() == r#"201 {"n":7}"#);
     c.check("override leaves other URLs alone", &["eval", "fetch('/api/echo').then(r => r.status)"], |o| o.trim() == "200");
     c.check("override list", &["override"], |o| o.contains("*/api/data") && o.contains("201"));
+    c.check("detach with a configured override", &["detach"], |o| o.contains("stopped debugging"));
+    c.check("reattach restores the configured override", &["eval", "fetch('/api/data').then(r => r.status)"], |o| o.trim() == "201");
+    c.check("open a second tab for HTTP isolation", &["tab", "new", &format!("{site}/two")], |o| o.contains("Page two"));
+    c.check("the override stays on its original tab", &["eval", "fetch('/api/data').then(r => r.status)"], |o| o.trim() == "200");
+    c.check("close the HTTP isolation tab", &["tab", "close"], |o| o.contains("closed tab"));
+    c.check("return to the original HTTP test tab", &["tab", "switch", &main_tab], |o| o.contains("Hrafn test page") || o.contains("submitted:ravens"));
     c.check("override clear", &["override", "clear"], |_| true);
     c.check("real response again", &["eval", "fetch('/api/data').then(r => r.text())"], |o| o.trim() == r#"{"n":42}"#);
     let net = c.check("net log has ids", &["net", "log", "--filter", "/api/data", "--limit", "1"], |o| o.contains("/api/data"));
@@ -499,68 +523,6 @@ pub fn run(unsandboxed: bool) {
     c.check("a new debugger session settles", &["wait-stable", "--timeout", "1500"], |o| o.contains("stable"));
     c.check("detach preserves captured requests", &["net", "log", "--filter", "/held-response"], |o| o.contains("/held-response"));
 
-    // ---- record and replay
-    c.check("reload before recording", &["reload"], |_| true);
-    c.check("record start", &["record", "start"], |o| o.contains("recording tab"));
-    c.check("rec: type", &["type", "#q", "ravens"], |_| true);
-    c.check("rec: Enter", &["keys", "Enter"], |_| true);
-    c.check("rec: select", &["select", "#color", "blue"], |_| true);
-    c.check("rec: click", &["click", "#go"], |_| true);
-    c.check("record status", &["record", "status"], |o| o.contains("step(s)"));
-    let plan = work.join("plan.txt");
-    let plan_s = plan.display().to_string();
-    c.check("record stop", &["record", "stop", &plan_s], |o| o.contains("saved"));
-    let plan_text = std::fs::read_to_string(&plan).unwrap_or_default();
-    let steps: Vec<&str> = plan_text.lines().filter(|l| !l.starts_with('#')).collect();
-    let want = [
-        format!("open {site}/"),
-        "type #q ravens".to_string(),
-        "keys Enter".to_string(),
-        "select #color blue".to_string(),
-        "click #go".to_string(),
-    ];
-    if steps == want.iter().map(String::as_str).collect::<Vec<_>>() {
-        eprintln!("PASS recorded plan is exact");
-    } else {
-        eprintln!("FAIL recorded plan:\n{plan_text}");
-        c.failures.push("recorded plan".into());
-    }
-    let tabs_before_replay = tab_ids(&c);
-    c.check("replay plan", &["run", &plan_s], |o| o.contains("5 passed, 0 failed"));
-    c.check("replay reached the same end state", &["eval", "document.title + ' / ' + document.getElementById('out').textContent + ' / ' + document.getElementById('color').value"], |o| o.trim() == "submitted:ravens / clicked / blue");
-    std::fs::write(&plan, format!("open {site}/\ntype #q explicit-tab-target\n")).unwrap();
-    c.check("replay can open a tab from an explicit starting tab", &["--tab", &test_tab, "run", &plan_s], |o| o.contains("2 passed, 0 failed"));
-    c.check("replay follows its new tab", &["eval", "document.getElementById('q').value"], |o| o.trim() == "explicit-tab-target");
-    c.check("replay leaves the starting tab's input alone", &["--tab", &test_tab, "eval", "document.getElementById('q').value"], |o| o.trim() == "ravens");
-    std::fs::write(&plan, "open about:blank\nclick \"#does-not-exist\"\nkeys Enter\n").unwrap();
-    let (ok, out, _) = c.h(&["run", &plan_s]);
-    if !ok && out.contains("FAIL line 2") && out.contains("1 passed, 1 failed") {
-        eprintln!("PASS replay stops at the first failing step");
-    } else {
-        eprintln!("FAIL replay failure handling:\n{out}");
-        c.failures.push("replay failure".into());
-    }
-    for id in tab_ids(&c).into_iter().filter(|id| !tabs_before_replay.contains(id)) {
-        c.check("close a replay tab", &["tab", "close", &id], |o| o.contains("closed tab"));
-    }
-    c.check("switch back to the test tab", &["tab", "switch", &test_tab], |o| o.contains("submitted:ravens"));
-    std::fs::write(&plan, "eval 'document.body.dataset.note = \"fixture secret\"'\neval 'throw new Error(\"fixture secret\")'\n").unwrap();
-    let (ok, out, err) = c.h(&["run", &plan_s, "--quiet"]);
-    if !ok && out.trim() == "FAIL line 2\n1 passed, 1 failed" && err.is_empty() {
-        eprintln!("PASS quiet replay keeps plan details out of its output");
-    } else {
-        eprintln!("FAIL quiet replay: {out}{err}");
-        c.failures.push("quiet replay".into());
-    }
-    c.check("single-quoted replay sets the intended value", &["eval", "document.body.dataset.note"], |o| o.trim() == "fixture secret");
-    std::fs::write(&plan, "eval \"fixture secret\n").unwrap();
-    let (ok, out, err) = c.h(&["run", &plan_s, "--quiet"]);
-    if !ok && out.trim() == "FAIL line 1\n0 passed, 1 failed" && err.is_empty() {
-        eprintln!("PASS quiet replay keeps parse diagnostics out of its output");
-    } else {
-        eprintln!("FAIL quiet replay parse error: {out}{err}");
-        c.failures.push("quiet replay parse error".into());
-    }
     let shot = work.join("shot.png");
     let shot_s = shot.display().to_string();
     c.check("screenshot", &["screenshot", &shot_s], |_| true);
@@ -628,6 +590,120 @@ pub fn run(unsandboxed: bool) {
     c.check("tab close", &["tab", "close"], |o| o.contains("closed tab"));
     c.check("detach", &["detach"], |o| o.contains("stopped debugging"));
 
+}
+
+fn refs_after_detached_navigation(c: &mut Ctx<'_>, site: &str) {
+    let old_url = format!("{site}/?before-detach");
+    let new_url = format!("{site}/two?after-detach");
+    c.check("open a tab for detached navigation", &["open", &old_url], |o| o.contains("Hrafn test page"));
+    let tree = c.check("read refs before detaching", &["read", "--tree-only"], |o| o.contains("button \"Press me\""));
+    let button_ref = tree.lines()
+        .find(|line| line.contains("button \"Press me\""))
+        .and_then(|line| line.rsplit_once('['))
+        .and_then(|(_, reference)| reference.strip_suffix(']'))
+        .unwrap_or_default();
+    c.check("schedule a navigation while detached", &[
+        "eval", "void setTimeout(() => { location.href = '/two?after-detach'; }, 1500)",
+    ], |_| true);
+    c.check("detach before the navigation", &["detach"], |o| o.contains("stopped debugging"));
+    c.check("the detached tab is still on the original page", &["tabs"], |o| o.contains(&old_url));
+
+    // Listing tabs observes navigation without reattaching the debugger.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (ok, out, _) = c.h(&["tabs"]);
+        if ok && out.lines().any(|line| line.contains("Page two") && line.ends_with(&new_url)) {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            eprintln!("FAIL the detached tab did not navigate");
+            c.failures.push("detached tab navigation".into());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let (ok, _, err) = c.h(&["html", button_ref]);
+    if !ok && err.contains("unknown ref") {
+        eprintln!("PASS refs reset after navigating while detached");
+    } else {
+        eprintln!("FAIL refs should reset after navigating while detached: {err}");
+        c.failures.push("refs reset after detached navigation".into());
+    }
+    c.check("close the detached navigation fixture", &["tab", "close"], |o| o.contains("closed tab"));
+}
+
+fn plan_replay(c: &mut Ctx<'_>, site: &str, work: &Path) {
+    let url = format!("{site}/");
+    let opened = c.check("open the replay fixture", &["open", &url], |o| o.contains("Hrafn test page"));
+    let test_tab = serde_json::from_str::<serde_json::Value>(&opened)
+        .ok().and_then(|v| v["id"].as_i64()).unwrap_or(0).to_string();
+    c.check("record start", &["record", "start"], |o| o.contains("recording tab"));
+    c.check("rec: type", &["type", "#q", "ravens"], |_| true);
+    c.check("rec: Enter", &["keys", "Enter"], |_| true);
+    c.check("rec: select", &["select", "#color", "blue"], |_| true);
+    c.check("rec: click", &["click", "#go"], |_| true);
+    c.check("record status", &["record", "status"], |o| o.contains("step(s)"));
+    let plan = work.join("plan.txt");
+    let plan_s = plan.display().to_string();
+    c.check("record stop", &["record", "stop", &plan_s], |o| o.contains("saved"));
+    let plan_text = std::fs::read_to_string(&plan).unwrap_or_default();
+    let steps: Vec<&str> = plan_text.lines().filter(|l| !l.starts_with('#')).collect();
+    let want = [
+        format!("open {site}/"),
+        "type #q ravens".to_string(),
+        "keys Enter".to_string(),
+        "select #color blue".to_string(),
+        "click #go".to_string(),
+    ];
+    if steps == want.iter().map(String::as_str).collect::<Vec<_>>() {
+        eprintln!("PASS recorded plan is exact");
+    } else {
+        eprintln!("FAIL recorded plan:\n{plan_text}");
+        c.failures.push("recorded plan".into());
+    }
+    let tabs_before_replay = tab_ids(c);
+    c.check("replay plan", &["run", &plan_s], |o| o.contains("5 passed, 0 failed"));
+    c.check("replay reached the same end state", &["eval", "document.title + ' / ' + document.getElementById('out').textContent + ' / ' + document.getElementById('color').value"], |o| o.trim() == "submitted:ravens / clicked / blue");
+    std::fs::write(&plan, format!("open {site}/\ntype #q explicit-tab-target\n")).unwrap();
+    c.check("replay can open a tab from an explicit starting tab", &["--tab", &test_tab, "run", &plan_s], |o| o.contains("2 passed, 0 failed"));
+    c.check("replay follows its new tab", &["eval", "document.getElementById('q').value"], |o| o.trim() == "explicit-tab-target");
+    c.check("replay leaves the starting tab's input alone", &["--tab", &test_tab, "eval", "document.getElementById('q').value"], |o| o.trim() == "ravens");
+    std::fs::write(&plan, "open about:blank\nclick \"#does-not-exist\"\nkeys Enter\n").unwrap();
+    let (ok, out, _) = c.h(&["run", &plan_s]);
+    if !ok && out.contains("FAIL line 2") && out.contains("1 passed, 1 failed") {
+        eprintln!("PASS replay stops at the first failing step");
+    } else {
+        eprintln!("FAIL replay failure handling:\n{out}");
+        c.failures.push("replay failure".into());
+    }
+    for id in tab_ids(c).into_iter().filter(|id| !tabs_before_replay.contains(id)) {
+        c.check("close a replay tab", &["tab", "close", &id], |o| o.contains("closed tab"));
+    }
+    c.check("switch back to the test tab", &["tab", "switch", &test_tab], |o| o.contains("submitted:ravens"));
+    std::fs::write(&plan, "eval 'document.body.dataset.note = \"fixture secret\"'\neval 'throw new Error(\"fixture secret\")'\n").unwrap();
+    let (ok, out, err) = c.h(&["run", &plan_s, "--quiet"]);
+    if !ok && out.trim() == "FAIL line 2\n1 passed, 1 failed" && err.is_empty() {
+        eprintln!("PASS quiet replay keeps plan details out of its output");
+    } else {
+        eprintln!("FAIL quiet replay: {out}{err}");
+        c.failures.push("quiet replay".into());
+    }
+    c.check("single-quoted replay sets the intended value", &["eval", "document.body.dataset.note"], |o| o.trim() == "fixture secret");
+    std::fs::write(&plan, "eval \"fixture secret\n").unwrap();
+    let (ok, out, err) = c.h(&["run", &plan_s, "--quiet"]);
+    if !ok && out.trim() == "FAIL line 1\n0 passed, 1 failed" && err.is_empty() {
+        eprintln!("PASS quiet replay keeps parse diagnostics out of its output");
+    } else {
+        eprintln!("FAIL quiet replay parse error: {out}{err}");
+        c.failures.push("quiet replay parse error".into());
+    }
+    c.check("close the replay fixture", &["tab", "close", &test_tab], |o| o.contains("closed tab"));
+}
+
+fn extension_frame_commands(c: &mut Ctx<'_>, site: &str, work: &Path) {
+    let plan = work.join("fallback-plan.txt");
+    let plan_s = plan.display().to_string();
     c.check("open a form with another extension frame", &["tab", "new", &format!("{site}/extension-frame")], |o| o.contains("Hrafn test page"));
     c.check("wait for extension frame", &["wait-for", "--text", "Extension frame loaded", "--timeout", "2000"], |o| o.contains("is there"));
     c.check("read the top-level page with an extension frame", &["read", "--text-only"], |o| {
@@ -674,8 +750,11 @@ pub fn run(unsandboxed: bool) {
     c.check("the dynamic frame click was delivered exactly once", &["read", "#out", "--text-only"], |o| o.trim() == "Frame click count: 1");
     c.check("close the dynamic extension frame test page", &["tab", "close"], |o| o.contains("closed tab"));
 
-    // ---- site adapters, against local mock-ups of each site's page structure
-    c.check("open mock ChatGPT", &["navigate", &format!("{site}/chatgpt")], |o| o.contains("ChatGPT"));
+}
+
+// Site adapters use local mock-ups of the supported page structures.
+fn site_adapters(c: &mut Ctx<'_>, site: &str, work: &Path) {
+    c.check("open mock ChatGPT", &["open", &format!("{site}/chatgpt")], |o| o.contains("ChatGPT"));
     c.check("chatgpt status", &["chatgpt", "status"], |o| o.contains("signed in: yes") && o.contains("model: Test-4"));
     c.check("chatgpt send", &["chatgpt", "send", "Hello", "raven"], |o| o.trim() == "You said: Hello raven. Ravens fly at dawn.");
     c.check("chatgpt send --stream", &["chatgpt", "send", "--stream", "Second", "question"], |o| o.trim() == "You said: Second question. Ravens fly at dawn.");
@@ -766,39 +845,13 @@ pub fn run(unsandboxed: bool) {
         c.failures.push("linkedin no page".into());
     }
 
-    let _ = brave.kill();
-    let _ = brave.wait();
-    // Give the host a moment to notice the browser is gone and remove its socket.
-    std::thread::sleep(Duration::from_millis(500));
-    let (ok, _, err) = c.h(&["status"]);
-    if !ok && err.contains("isn't connected") {
-        eprintln!("PASS clear message when the browser is gone");
-    } else {
-        eprintln!("FAIL message when the browser is gone: {err}");
-        c.failures.push("disconnected message".into());
-    }
-    let _ = std::fs::remove_dir_all(&work);
-    // process::exit skips destructors, so restore the registration first.
-    drop(_registration);
-
-    if c.failures.is_empty() {
-        eprintln!("\nALL E2E CHECKS PASSED");
-    } else {
-        eprintln!("\n{} FAILED: {}", c.failures.len(), c.failures.join(", "));
-        std::process::exit(1);
-    }
 }
 
 /// Tab ids from `hrafn tabs` (lines look like "* 1234567  Title  URL").
-fn tab_ids(c: &Ctx) -> Vec<String> {
+fn tab_ids(c: &Ctx<'_>) -> Vec<String> {
     let (_, out, _) = c.h(&["tabs"]);
     out.lines()
         .filter_map(|l| l.trim_start_matches('*').split_whitespace().next().map(String::from))
         .filter(|w| w.chars().all(|ch| ch.is_ascii_digit()))
         .collect()
-}
-
-fn tail(s: &str, n: usize) -> String {
-    let lines: Vec<&str> = s.lines().collect();
-    lines[lines.len().saturating_sub(n)..].join("\n")
 }

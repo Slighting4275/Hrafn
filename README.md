@@ -155,13 +155,25 @@ page changes; run `read` again. Add `--tab ID` to act on a specific tab and
 ## Tests
 
 ```sh
-cargo test --workspace            # unit tests
-cargo xtask e2e --unsandboxed     # full run in a throwaway headless Brave
-cargo xtask e2e                   # the same, sandboxed like your Brave
+cargo test --workspace --locked
+cargo check --locked -p hrafn-ext --target wasm32-unknown-unknown
+cargo xtask e2e --unsandboxed
+cargo xtask e2e
+cargo xtask bench --samples 5
 ```
 
-The end-to-end test uses a temporary profile and a local test site; your own
-browser and profile are never touched.
+Browser tests and benchmarks build Hrafn and run headlessly in a throwaway Brave
+profile against a local test site. Both print the source SHA-256 for the build
+under test. They stop their browser and clean up the profile on Ctrl-C and
+SIGTERM.
+
+Use `e2e --unsandboxed` for the direct Brave binary, or `e2e` to test through
+the Firejail wrapper with the current system host installed. The benchmark uses
+the direct binary. Set `BRAVE_BIN` to select another Brave executable.
+
+The benchmark checks each action's effect and prints the median and range for
+each CLI round trip. `--samples` sets the number of samples per action and
+defaults to five.
 
 ## License
 

@@ -5,8 +5,10 @@
 //! changes. Page structure lives in the small JavaScript snippets below, with
 //! several fallbacks each, because these sites change their markup often.
 
+use crate::chatgpt_answer::{self, Conversation, Observation, RealClock};
+use hrafn_proto::command::{Click, Condition, WaitFor, WaitStable};
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub type Rpc<'a> = &'a dyn Fn(&str, Value, Option<i64>) -> Result<Value, String>;
 
@@ -60,7 +62,7 @@ fn site_tab(rpc: Rpc, tab: Option<i64>, host: &str, home: &str, looks_right: &st
 }
 
 fn wait_for(rpc: Rpc, tab: i64, selector: &str, ms: u64) -> Result<(), String> {
-    rpc("wait_for", json!({ "selector": selector, "timeout_ms": ms }), Some(tab)).map(|_| ())
+    rpc(WaitFor::NAME, WaitFor::args(Condition::Selector(selector), false, Some(ms)), Some(tab)).map(|_| ())
 }
 
 // ======================================================================== ChatGPT
@@ -112,8 +114,8 @@ fn chatgpt_state_js() -> String {
         .replace("visible(MODEL)", &format!("visible({})", js_str(MODEL_BUTTONS)))
 }
 
-/// Click the first *visible* element matching `selectors` (by its on-screen centre).
-fn click_visible(rpc: Rpc, tab: i64, selectors: &str) -> Result<(), String> {
+/// Locate the first visible match by its on-screen centre.
+fn visible_control(rpc: Rpc, tab: i64, selectors: &str) -> Result<Option<[f64; 2]>, String> {
     let xy = eval(
         rpc,
         Some(tab),
@@ -123,9 +125,15 @@ fn click_visible(rpc: Rpc, tab: i64, selectors: &str) -> Result<(), String> {
         ),
     )?;
     if xy.is_null() {
-        return Err("not visible".into());
+        return Ok(None);
     }
-    rpc("click", json!({ "at": xy }), Some(tab)).map(|_| ())
+    let point = serde_json::from_value::<[f64; 2]>(xy).map_err(|_| "invalid control coordinates")?;
+    Ok(Some(point))
+}
+
+fn click_visible(rpc: Rpc, tab: i64, selectors: &str) -> Result<(), String> {
+    let point = visible_control(rpc, tab, selectors)?.ok_or("not visible")?;
+    rpc(Click::NAME, Click::at(point), Some(tab)).map(|_| ())
 }
 
 fn chatgpt_state(rpc: Rpc, tab: i64) -> Result<Value, String> {
@@ -184,8 +192,17 @@ pub fn chatgpt(rpc: Rpc, tab: Option<i64>, args: &[String], raw_json: bool) -> R
             if prompt.trim().is_empty() {
                 return Err("usage: hrafn chatgpt send <prompt> [--stream] [--timeout SECONDS]  (prompt `-` reads stdin)".into());
             }
-            let answer = chatgpt_send(rpc, tab, &prompt, stream, Duration::from_secs(timeout))?;
-            if !stream {
+            let mut emit = |chunk: &str| {
+                use std::io::Write;
+                print!("{chunk}");
+                let _ = std::io::stdout().flush();
+            };
+            let progress = stream.then_some(&mut emit as &mut dyn FnMut(&str));
+            let page = ChatGptPage { rpc, tab };
+            let answer = chatgpt_answer::send(&page, &RealClock::start(), &prompt, Duration::from_secs(timeout), progress)?;
+            if stream {
+                println!();
+            } else {
                 println!("{answer}");
             }
             Ok(())
@@ -269,55 +286,39 @@ pub fn chatgpt(rpc: Rpc, tab: Option<i64>, args: &[String], raw_json: bool) -> R
     }
 }
 
-fn chatgpt_send(rpc: Rpc, tab: i64, prompt: &str, stream: bool, timeout: Duration) -> Result<String, String> {
-    wait_for(rpc, tab, COMPOSER, 30_000).map_err(|_| "no ChatGPT message box on the page (are you signed in?)".to_string())?;
-    let before = chatgpt_state(rpc, tab)?;
-    if before["logged_in"] != true {
-        return Err("ChatGPT is not signed in in this browser".into());
+struct ChatGptPage<'a> {
+    rpc: Rpc<'a>,
+    tab: i64,
+}
+
+impl Conversation for ChatGptPage<'_> {
+    fn wait_for_composer(&self) -> Result<(), String> {
+        wait_for(self.rpc, self.tab, COMPOSER, 30_000)
     }
-    if before["generating"] == true {
-        return Err("ChatGPT is still answering; wait or run `hrafn chatgpt stop`".into());
+
+    fn observe(&self) -> Result<Observation, String> {
+        let state = chatgpt_state(self.rpc, self.tab)?;
+        Ok(Observation {
+            logged_in: state["logged_in"] == true,
+            generating: state["generating"] == true,
+            assistant_count: state["assistant_count"].as_i64().unwrap_or(0),
+            text: state["last"].as_str().unwrap_or("").to_owned(),
+        })
     }
-    let count = before["assistant_count"].as_i64().unwrap_or(0);
-    // `type` empties the composer first, then types (insertText works with the rich editor).
-    rpc("type", json!({ "target": "#prompt-textarea", "text": prompt }), Some(tab))
-        .or_else(|_| rpc("type", json!({ "target": COMPOSER, "text": prompt }), Some(tab)))?;
-    std::thread::sleep(Duration::from_millis(300));
-    if click_visible(rpc, tab, "[data-testid=\"send-button\"], button[aria-label=\"Send prompt\" i], button[aria-label*=\"Send message\" i]").is_err() {
-        rpc("keys", json!({ "combo": "Enter" }), Some(tab))?;
+
+    fn type_prompt(&self, prompt: &str) -> Result<(), String> {
+        (self.rpc)("type", json!({"target": "#prompt-textarea", "text": prompt}), Some(self.tab))
+            .or_else(|_| (self.rpc)("type", json!({"target": COMPOSER, "text": prompt}), Some(self.tab)))
+            .map(|_| ())
     }
-    // Wait for a new answer, then for it to finish and stop changing.
-    let start = Instant::now();
-    let mut shown = String::new();
-    let mut last_text = String::new();
-    let mut stable_since = Instant::now();
-    loop {
-        if start.elapsed() > timeout {
-            return Err(format!("no complete answer after {}s (the partial answer is in `hrafn chatgpt read`)", timeout.as_secs()));
-        }
-        std::thread::sleep(Duration::from_millis(400));
-        let s = chatgpt_state(rpc, tab)?;
-        if s["assistant_count"].as_i64().unwrap_or(0) <= count {
-            continue;
-        }
-        let text = s["last"].as_str().unwrap_or("").to_string();
-        // Stream only what was appended; if the page rewrote earlier text, the
-        // final answer is still complete in `hrafn chatgpt read`.
-        if stream && text.len() > shown.len() && text.starts_with(shown.as_str()) {
-            use std::io::Write;
-            print!("{}", &text[shown.len()..]);
-            let _ = std::io::stdout().flush();
-            shown = text.clone();
-        }
-        if text != last_text {
-            last_text = text;
-            stable_since = Instant::now();
-        } else if s["generating"] != true && !last_text.is_empty() && stable_since.elapsed() > Duration::from_millis(1200) {
-            if stream {
-                println!();
-            }
-            return Ok(last_text);
-        }
+
+    fn submit(&self) -> Result<(), String> {
+        let selectors = r#"[data-testid="send-button"], button[aria-label="Send prompt" i], button[aria-label*="Send message" i]"#;
+        match visible_control(self.rpc, self.tab, selectors)? {
+            Some(point) => (self.rpc)(Click::NAME, Click::at(point), Some(self.tab))?,
+            None => (self.rpc)("keys", json!({"combo": "Enter"}), Some(self.tab))?,
+        };
+        Ok(())
     }
 }
 
@@ -467,7 +468,7 @@ pub fn linkedin(rpc: Rpc, tab: Option<i64>, args: &[String], raw_json: bool) -> 
         Some(url) => rpc("open", json!({ "url": url }), None)?["id"].as_i64().ok_or("could not open the page")?,
         None => site_tab(rpc, tab, "linkedin.com", "", LOOKS_LIKE_LINKEDIN)?,
     };
-    let _ = rpc("wait_stable", json!({ "quiet_ms": 600, "timeout_ms": 10_000 }), Some(tab));
+    let _ = rpc(WaitStable::NAME, WaitStable::args(Some(600), Some(10_000)), Some(tab));
     let data = if sub == "attendees" {
         eval(rpc, Some(tab), &format!("{LINKEDIN_ATTENDEES}({max})"))?
     } else {
@@ -615,7 +616,7 @@ pub fn gdocs(rpc: Rpc, tab: Option<i64>, args: &[String], raw_json: bool) -> Res
             }
             if at_end {
                 // Put the cursor in the document, then jump to its end.
-                let _ = rpc("click", json!({ "target": ".kix-appview-editor, .kix-page-paginated, .kix-canvas-tile-content" }), Some(tab));
+                let _ = rpc(Click::NAME, Click::on(".kix-appview-editor, .kix-page-paginated, .kix-canvas-tile-content"), Some(tab));
                 rpc("keys", json!({ "combo": "Control+End" }), Some(tab))?;
             }
             // Typing goes to Docs' hidden input, wherever its cursor is.
@@ -650,13 +651,13 @@ pub fn gdocs(rpc: Rpc, tab: Option<i64>, args: &[String], raw_json: bool) -> Res
                     n.saturating_sub(1)
                 ),
             )?;
-            match clicked.as_array() {
-                Some(xy) => {
-                    rpc("click", json!({ "at": xy }), Some(tab))?;
-                    println!("on slide {n}");
-                    Ok(())
-                }
-                None => Err(format!("there are {} slides", clicked)),
+            if clicked.is_array() {
+                let point = serde_json::from_value::<[f64; 2]>(clicked).map_err(|_| "invalid slide coordinates")?;
+                rpc(Click::NAME, Click::at(point), Some(tab))?;
+                println!("on slide {n}");
+                Ok(())
+            } else {
+                Err(format!("there are {} slides", clicked))
             }
         }
         "notes" => {
@@ -689,6 +690,40 @@ mod tests {
             other => Err(format!("unexpected command {other}")),
         };
         assert_eq!(site_tab(&rpc, None, "linkedin.com", "", "false").unwrap(), 3);
+    }
+
+    #[test]
+    fn chatgpt_uses_enter_only_when_no_send_button_is_visible() {
+        use std::cell::RefCell;
+
+        for visible in [true, false] {
+            let commands = RefCell::new(Vec::new());
+            let rpc = |name: &str, args: Value, tab: Option<i64>| {
+                assert_eq!(tab, Some(7));
+                commands.borrow_mut().push(name.to_owned());
+                match name {
+                    "eval" if visible => Ok(json!([20, 40])),
+                    "eval" => Ok(Value::Null),
+                    Click::NAME => {
+                        assert_eq!(Click::decode(&args).point.coordinates()?, Some([20.0, 40.0]));
+                        Err("click outcome could not be confirmed".into())
+                    }
+                    "keys" => {
+                        assert_eq!(args["combo"], "Enter");
+                        Ok(Value::Null)
+                    }
+                    _ => panic!("unexpected command {name}"),
+                }
+            };
+            let result = ChatGptPage { rpc: &rpc, tab: 7 }.submit();
+            if visible {
+                assert_eq!(result, Err("click outcome could not be confirmed".into()));
+                assert_eq!(*commands.borrow(), ["eval", Click::NAME]);
+            } else {
+                assert_eq!(result, Ok(()));
+                assert_eq!(*commands.borrow(), ["eval", "keys"]);
+            }
+        }
     }
 
     #[test]

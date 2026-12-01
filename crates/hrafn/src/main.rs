@@ -4,6 +4,7 @@
 //! program; this binary still works as a host when started with an extension origin
 //! (older installs registered it that way).
 
+mod chatgpt_answer;
 mod cli;
 mod ocr;
 mod plan;

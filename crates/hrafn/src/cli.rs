@@ -2,6 +2,7 @@
 
 use hrafn::paths;
 use base64::Engine;
+use hrafn_proto::command::{Click, Condition, WaitFor, WaitStable};
 use hrafn_proto::{HOST_NAME, Request, Response};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -210,7 +211,7 @@ pub fn build_for_tests(cmd: &str, rest: &[String]) -> Result<(String, Value), St
     build(cmd, rest)
 }
 
-fn build(cmd: &str, rest: &[String]) -> Result<(String, Value), String> {
+pub(crate) fn build(cmd: &str, rest: &[String]) -> Result<(String, Value), String> {
     let mut r: Vec<String> = rest.to_vec();
     let out = |name: &str, a: Value| Ok((name.to_string(), a));
     match cmd {
@@ -258,12 +259,12 @@ fn build(cmd: &str, rest: &[String]) -> Result<(String, Value), String> {
             } else {
                 1
             };
-            let button = if cmd == "rightclick" || flag(&mut r, "--right") { "right" } else { "left" };
+            let button = if cmd == "rightclick" || flag(&mut r, "--right") { "right" } else { Click::LEFT };
             if at.is_none() {
                 need(&r, 1, &format!("{cmd} <target> | {cmd} --at X,Y"))?;
             }
-            let name = if cmd == "hover" { "hover" } else { "click" };
-            out(name, json!({ "target": r.first(), "at": at, "count": count, "button": button }))
+            let name = if cmd == "hover" { "hover" } else { Click::NAME };
+            out(name, Click::args(r.first().map(String::as_str), at, count, button))
         }
         "drag" => {
             let from_at = opt(&mut r, "--from-at").map(|s| coords(&s)).transpose()?;
@@ -294,10 +295,13 @@ fn build(cmd: &str, rest: &[String]) -> Result<(String, Value), String> {
             let text = opt(&mut r, "--text");
             let timeout = num(opt(&mut r, "--timeout"), "--timeout")?;
             let gone = flag(&mut r, "--gone");
-            if text.is_none() {
+            let condition = if let Some(text) = &text {
+                Condition::Text(text)
+            } else {
                 need(&r, 1, "wait-for <selector> | wait-for --text TEXT [--gone] [--timeout MS]")?;
-            }
-            out("wait_for", json!({ "selector": if text.is_none() { r.first().cloned() } else { None }, "text": text, "gone": gone, "timeout_ms": timeout }))
+                Condition::Selector(&r[0])
+            };
+            out(WaitFor::NAME, WaitFor::args(condition, gone, timeout))
         }
         "diff" => out("diff", json!({})),
         "style" => match r.first().map(String::as_str) {
@@ -383,7 +387,7 @@ fn build(cmd: &str, rest: &[String]) -> Result<(String, Value), String> {
         "wait-stable" => {
             let quiet = num(opt(&mut r, "--ms"), "--ms")?;
             let timeout = num(opt(&mut r, "--timeout"), "--timeout")?;
-            out("wait_stable", json!({ "quiet_ms": quiet, "timeout_ms": timeout }))
+            out(WaitStable::NAME, WaitStable::args(quiet, timeout))
         }
         "screenshot" => {
             let full = flag(&mut r, "--full");
@@ -436,7 +440,7 @@ fn connect() -> Option<UnixStream> {
     paths::client_sockets().iter().find_map(|s| UnixStream::connect(s).ok())
 }
 
-fn call(cmd: &str, args: Value, tab: Option<i64>) -> Result<Response, String> {
+pub(crate) fn call(cmd: &str, args: Value, tab: Option<i64>) -> Result<Response, String> {
     let stream = connect().ok_or_else(|| NOT_CONNECTED.to_string())?;
     stream.set_read_timeout(Some(Duration::from_secs(160))).ok();
     let req = Request { id: 1, cmd: cmd.into(), args, tab };
@@ -578,11 +582,8 @@ fn net_body(res: &Value, rest: &[String]) -> i32 {
     }
 }
 
-/// Commands after which a replay waits for the page to settle.
-const SETTLE_AFTER: [&str; 11] = ["open", "navigate", "back", "forward", "reload", "click", "type", "select", "keys", "drag", "switch"];
-
 /// Run a plan file (or `-` for stdin): one command per line.
-fn run_plan(rest: &[String], mut tab: Option<i64>) -> i32 {
+fn run_plan(rest: &[String], tab: Option<i64>) -> i32 {
     let keep_going = rest.iter().any(|a| a == "--keep-going");
     let quiet = rest.iter().any(|a| a == "--quiet");
     let Some(src) = rest.iter().find(|a| !a.starts_with("--")) else {
@@ -600,78 +601,18 @@ fn run_plan(rest: &[String], mut tab: Option<i64>) -> i32 {
             Err(e) => return fail(format!("could not read {src}: {e}")),
         }
     };
-    let (mut passed, mut failed) = (0, 0);
-    for (n, line) in text.lines().enumerate() {
-        let words = match crate::plan::split(line) {
-            Ok(Some(w)) => w,
-            Ok(None) => continue,
-            Err(e) => {
-                if quiet {
-                    println!("FAIL line {}", n + 1);
-                } else {
-                    println!("FAIL line {}: {e}", n + 1);
-                }
-                failed += 1;
-                if keep_going { continue } else { break }
-            }
-        };
-        let (cmd, args) = (&words[0], &words[1..]);
-        let result: Result<String, String> = if cmd == "wait" {
-            match args.first().and_then(|m| m.parse::<u64>().ok()) {
-                Some(ms) => {
-                    std::thread::sleep(Duration::from_millis(ms));
-                    Ok(format!("waited {ms} ms"))
-                }
-                None => Err("usage: wait <ms>".into()),
-            }
-        } else if ["run", "doctor", "help", "screenshot"].contains(&cmd.as_str()) {
-            Err(format!("`{cmd}` can't be used inside a plan"))
-        } else {
-            build(cmd, args).and_then(|(name, a)| {
-                let closed_tab = a["id"].as_i64().or(tab);
-                let resp = call(&name, a, tab)?;
-                if !resp.ok {
-                    return Err(resp.error.unwrap_or_else(|| "failed".into()));
-                }
-                match name.as_str() {
-                    "open" | "switch" => tab = resp.result["id"].as_i64(),
-                    "close" if closed_tab == tab => tab = None,
-                    _ => {}
-                }
-                if SETTLE_AFTER.contains(&name.as_str()) {
-                    let settled = call("wait_stable", json!({ "quiet_ms": 300, "timeout_ms": 8000 }), tab)
-                        .and_then(|response| if response.ok { Ok(()) } else { Err(response.error.unwrap_or_else(|| "wait failed".into())) });
-                    settled.map_err(|e| format!("action completed, but the page did not settle: {e}"))?;
-                }
-                Ok(match &resp.result {
-                    Value::String(s) => s.clone(),
-                    Value::Object(o) if o.contains_key("title") => o["title"].as_str().unwrap_or("").to_string(),
-                    _ => "ok".into(),
-                })
-            })
-        };
-        match result {
-            Ok(msg) => {
-                passed += 1;
-                if !quiet {
-                    println!("ok   line {}: {}  ({})", n + 1, line.trim(), msg.lines().next().unwrap_or(""));
-                }
-            }
-            Err(e) => {
-                failed += 1;
-                if quiet {
-                    println!("FAIL line {}", n + 1);
-                } else {
-                    println!("FAIL line {}: {}  ({e})", n + 1, line.trim());
-                }
-                if !keep_going {
-                    break;
-                }
-            }
+    use crate::plan::StepOutcome;
+    let summary = crate::plan::replay(&text, tab, keep_going, |n, line, outcome| match outcome {
+        StepOutcome::Applied(_) if quiet => {}
+        StepOutcome::Applied(msg) => {
+            println!("ok   line {n}: {}  ({})", line.trim(), msg.lines().next().unwrap_or(""));
         }
-    }
-    println!("{passed} passed, {failed} failed");
-    if failed == 0 { 0 } else { 1 }
+        StepOutcome::InvalidSyntax(_) | StepOutcome::Failed(_) if quiet => println!("FAIL line {n}"),
+        StepOutcome::InvalidSyntax(error) => println!("FAIL line {n}: {error}"),
+        StepOutcome::Failed(error) => println!("FAIL line {n}: {}  ({error})", line.trim()),
+    });
+    println!("{} passed, {} failed", summary.passed, summary.failed);
+    i32::from(summary.failed != 0)
 }
 
 /// `hrafn ocr`: read text from the page (or an image file) with the pure-Rust OCR engine.
@@ -727,7 +668,7 @@ fn ocr_cmd(mut r: Vec<String>, tab: Option<i64>, raw_json: bool) -> i32 {
         };
         let (x, y) = place(b);
         if click_text.is_some() {
-            return match call("click", json!({ "at": [x, y], "count": 1, "button": "left" }), tab) {
+            return match call(Click::NAME, Click::at([x, y]), tab) {
                 Ok(r) if r.ok => {
                     println!("clicked \"{q}\" at {x},{y} (line: {})", lines[i].text);
                     0

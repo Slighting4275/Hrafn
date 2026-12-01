@@ -1,7 +1,7 @@
 //! Page command policy shared by the debugger and the isolated main page.
 
 use hrafn_proto::Request;
-use hrafn_proto::command::{Click, Condition, WaitFor, WaitStable};
+use hrafn_proto::command::{Click, Condition, TargetPoint, WaitFor, WaitStable};
 use serde_json::{Value, json};
 
 pub(crate) const DEFAULT_MAX_CHARS: usize = 30_000;
@@ -22,7 +22,7 @@ pub(crate) trait PageAdapter {
         command: &str,
         args: &Value,
     ) -> Result<Value, String>;
-    async fn prepare_click(&self, click: &Click<'_>) -> Result<(f64, f64, String), String>;
+    async fn move_pointer_to(&self, target: &TargetPoint<'_>) -> Result<(f64, f64, String), String>;
     async fn send_click(&self, x: f64, y: f64, button: &str, count: u32) -> Result<(), String>;
     fn next_click_id(&self) -> String;
     fn network_activity(&self) -> (usize, f64);
@@ -71,7 +71,7 @@ fn extension_frame_denied(error: &str) -> bool {
 
 async fn click(browser: &impl PageAdapter, request: &Request) -> Result<Value, String> {
     let click = Click::decode(&request.args);
-    let Some((x, y, target)) = debugger_result(browser.prepare_click(&click).await)? else {
+    let Some((x, y, target)) = debugger_result(browser.move_pointer_to(&click.point).await)? else {
         return page_fallback(browser, request, FallbackCommand::Click).await;
     };
     let button = click.button;
@@ -411,7 +411,7 @@ mod tests {
             self.reply(command)
         }
 
-        async fn prepare_click(&self, _: &Click<'_>) -> Result<(f64, f64, String), String> {
+        async fn move_pointer_to(&self, _: &TargetPoint<'_>) -> Result<(f64, f64, String), String> {
             self.reply("prepare").map(|_| (5.0, 10.0, "#go".into()))
         }
 

@@ -317,7 +317,7 @@ fn run_with_fixture(
             return 2;
         }
     };
-    crate::build();
+    crate::compile();
     // Sandboxed runs use the installed host. Direct runs copy each freshly
     // built artifact into the private work directory.
     let (brave, program) = if unsandboxed {
@@ -488,6 +488,15 @@ fn page_commands(c: &mut Ctx<'_>, site: &str, work: &Path) {
     c.check("style gone", &["eval", "getComputedStyle(document.getElementById('out')).color"], |o| o.trim() != "rgb(255, 0, 0)");
     c.check("headers add", &["headers", "add", "X-Hrafn-Test", "raven"], |o| o.contains("X-Hrafn-Test"));
     c.check("header is sent", &["eval", "fetch('/api/echo').then(r => r.json()).then(j => j.header)"], |o| o.trim() == "raven");
+    let (ok, _, error) = c.h(&["headers", "add", "X-Hrafn-Test", "invalid\r\nvalue"]);
+    if !ok && error.contains("Network.setExtraHTTPHeaders") {
+        eprintln!("PASS the browser rejected an invalid header update");
+    } else {
+        eprintln!("FAIL expected the browser to reject an invalid header update: {error}");
+        c.failures.push("browser rejects an invalid header update".into());
+    }
+    c.check("the previous header stays listed after rejection", &["headers"], |o| o.trim() == "X-Hrafn-Test: raven");
+    c.check("the previous header is still sent after rejection", &["eval", "fetch('/api/echo').then(r => r.json()).then(j => j.header)"], |o| o.trim() == "raven");
     c.check("detach with a configured header", &["detach"], |o| o.contains("stopped debugging"));
     c.check("reattach restores the configured header", &["eval", "fetch('/api/echo').then(r => r.json()).then(j => j.header)"], |o| o.trim() == "raven");
     c.check("headers clear", &["headers", "clear"], |_| true);
@@ -502,6 +511,16 @@ fn page_commands(c: &mut Ctx<'_>, site: &str, work: &Path) {
     c.check("the override stays on its original tab", &["eval", "fetch('/api/data').then(r => r.status)"], |o| o.trim() == "200");
     c.check("close the HTTP isolation tab", &["tab", "close"], |o| o.contains("closed tab"));
     c.check("return to the original HTTP test tab", &["tab", "switch", &main_tab], |o| o.contains("Hrafn test page") || o.contains("submitted:ravens"));
+    c.check("add an overlapping override", &["override", "add", "*/api/*", "--status", "202", "--body", "wide"], |o| o.contains("fake response"));
+    c.check("the earlier override wins for an overlapping URL", &["eval", "fetch('/api/data').then(r => r.status)"], |o| o.trim() == "201");
+    c.check("replace the specific override", &["override", "add", "*/api/data", "--status", "203", "--body", "specific"], |o| o.contains("fake response"));
+    c.check("the replacement is listed after the broader rule", &["override", "list"], |o| {
+        let mut rules = o.lines();
+        rules.next().is_some_and(|line| line.starts_with("*/api/* ") && line.contains("202"))
+            && rules.next().is_some_and(|line| line.starts_with("*/api/data ") && line.contains("203"))
+            && rules.next().is_none()
+    });
+    c.check("the broader override now wins the overlap", &["eval", "fetch('/api/data').then(r => r.status)"], |o| o.trim() == "202");
     c.check("override clear", &["override", "clear"], |_| true);
     c.check("real response again", &["eval", "fetch('/api/data').then(r => r.text())"], |o| o.trim() == r#"{"n":42}"#);
     let net = c.check("net log has ids", &["net", "log", "--filter", "/api/data", "--limit", "1"], |o| o.contains("/api/data"));

@@ -50,9 +50,12 @@ fn benchmark(c: &Ctx<'_>, site: &str, work: &Path, samples: usize) -> Result<(),
 
     measure("Status", samples, |_| {
         let (elapsed, out) = command(c, &["status"])?;
+        let status = parse(&out)?;
         expect(
-            Value::is_object(&parse(&out)?),
-            "status returned a browser response",
+            ["extension", "browser"].iter().all(|field| {
+                status[*field].as_str().is_some_and(|value| !value.is_empty())
+            }),
+            "status contains the extension version and browser information",
         )?;
         Ok(elapsed)
     })?;
@@ -162,6 +165,11 @@ fn benchmark(c: &Ctx<'_>, site: &str, work: &Path, samples: usize) -> Result<(),
             "--timeout",
             "2500",
         ],
+    )?;
+    let (ok, _, error) = c.h(&["eval", "document.title"]);
+    expect(
+        !ok && error.contains("Cannot access a chrome-extension:// URL of different extension"),
+        "the extension frame blocks the debugger before timing the fallback click",
     )?;
     measure("Main-page fallback click", samples, |sample| {
         let input = format!("fixture input {sample}");

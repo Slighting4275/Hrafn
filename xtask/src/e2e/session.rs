@@ -93,8 +93,7 @@ impl BrowserSession {
         .map_err(|e| format!("register test host: {e}"))?;
 
         let ext = self.path().join("ext");
-        crate::copy_extension(&crate::dist(), &ext)
-            .map_err(|e| format!("copy test extension: {e}"))?;
+        crate::package_extension(&ext);
         let fixture = self.path().join("extension-frame-fixture");
         super::extension_frame_fixture(&fixture);
         let extensions = format!("{},{}", ext.display(), fixture.display());

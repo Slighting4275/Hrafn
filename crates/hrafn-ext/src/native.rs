@@ -16,6 +16,7 @@ struct RequestOrigin<P> {
 
 struct Connection<P> {
     current: Option<Rc<Port<P>>>,
+    retrying_port: Option<Weak<Port<P>>>,
     reconnect_delay: i32,
 }
 
@@ -23,6 +24,7 @@ impl<P> Default for Connection<P> {
     fn default() -> Self {
         Self {
             current: None,
+            retrying_port: None,
             reconnect_delay: INITIAL_DELAY,
         }
     }
@@ -32,6 +34,7 @@ impl<P> Connection<P> {
     fn connect(&mut self, port: P) -> Rc<Port<P>> {
         let port = Rc::new(Port(port));
         self.current = Some(port.clone());
+        self.retrying_port = None;
         port
     }
 
@@ -46,6 +49,7 @@ impl<P> Connection<P> {
             return None;
         }
         self.current = None;
+        self.retrying_port = Some(Rc::downgrade(port));
         let delay = self.reconnect_delay;
         self.reconnect_delay = (delay * 2).min(MAX_DELAY);
         Some(delay)
@@ -55,6 +59,10 @@ impl<P> Connection<P> {
         if self.is_current(port) {
             self.reconnect_delay = INITIAL_DELAY;
         }
+    }
+
+    fn may_retry(&self, port: &Weak<Port<P>>) -> bool {
+        self.retrying_port.as_ref().is_some_and(|owner| owner.ptr_eq(port))
     }
 
     fn receive(&self, port: &Rc<Port<P>>, id: u64) -> Option<RequestOrigin<P>> {
@@ -171,9 +179,12 @@ mod chrome {
                 if let Some(delay) =
                     CONNECTION.with_borrow_mut(|connection| connection.disconnect(&port))
                 {
+                    let retrying_port = Rc::downgrade(&port);
                     spawn_local(async move {
                         sleep(delay).await;
-                        ensure_connected(dispatch);
+                        if CONNECTION.with_borrow(|connection| connection.may_retry(&retrying_port)) {
+                            ensure_connected(dispatch);
+                        }
                     });
                 }
             })
@@ -227,5 +238,24 @@ mod tests {
         let third = connection.connect("third");
         connection.stayed_connected(&third);
         assert_eq!(connection.disconnect(&third), Some(INITIAL_DELAY));
+    }
+
+    #[test]
+    fn a_stale_retry_cannot_bypass_the_replacement_connections_backoff() {
+        let mut connection = Connection::default();
+        let first = connection.connect("first");
+        let first_retry = Rc::downgrade(&first);
+        assert_eq!(connection.disconnect(&first), Some(INITIAL_DELAY));
+        assert!(connection.may_retry(&first_retry));
+        drop(first);
+
+        let second = connection.connect("second, from the keepalive");
+        assert!(!connection.may_retry(&first_retry));
+        let second_retry = Rc::downgrade(&second);
+        assert_eq!(connection.disconnect(&second), Some(INITIAL_DELAY * 2));
+        drop(second);
+
+        assert!(!connection.may_retry(&first_retry));
+        assert!(connection.may_retry(&second_retry));
     }
 }

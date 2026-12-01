@@ -579,8 +579,8 @@ impl PageAdapter for ChromePage {
         main_page_action(self.0, url, command, args).await
     }
 
-    async fn prepare_click(&self, click: &Click<'_>) -> Result<(f64, f64, String), String> {
-        let (x, y, target) = resolve_point(self.0, &click.point).await?;
+    async fn move_pointer_to(&self, point: &TargetPoint<'_>) -> Result<(f64, f64, String), String> {
+        let (x, y, target) = resolve_point(self.0, point).await?;
         mouse(self.0, "mouseMoved", x, y).await?;
         Ok((x, y, target))
     }
@@ -672,7 +672,8 @@ async fn debugger_page_command(r: &Request, tab: i64) -> Result<Value, String> {
             Ok(cdp(tab, "DOM.getOuterHTML", json!({"backendNodeId": b})).await?["outerHTML"].clone())
         }
         "hover" => {
-            let (_, _, target) = ChromePage(tab).prepare_click(&Click::decode(&r.args)).await?;
+            let point = TargetPoint::decode(&r.args, "target", "at");
+            let (_, _, target) = ChromePage(tab).move_pointer_to(&point).await?;
             let info = tab_info(tab).await?;
             Ok(json!(format!("hovering over {target} — now at {}", info["url"].as_str().unwrap_or(""))))
         }

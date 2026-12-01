@@ -104,18 +104,27 @@ fn source_digest() -> io::Result<String> {
 }
 
 pub fn build() {
+    compile();
+    let dist = dist();
+    let _ = std::fs::remove_dir_all(&dist);
+    package_extension(&dist);
+}
+
+fn compile() {
     let root = root();
     run(Command::new("cargo").current_dir(&root).args(["build", "--locked", "--release", "-p", "hrafn"]));
     run(Command::new("cargo")
         .current_dir(&root)
         .args(["build", "--locked", "--release", "-p", "hrafn-ext", "--target", "wasm32-unknown-unknown"]));
-    let dist = dist();
-    let _ = std::fs::remove_dir_all(&dist);
-    std::fs::create_dir_all(&dist).unwrap();
+}
+
+fn package_extension(dist: &Path) {
+    let root = root();
+    std::fs::create_dir_all(dist).unwrap();
     run(Command::new("wasm-bindgen")
         .arg(root.join("target/wasm32-unknown-unknown/release/hrafn_ext.wasm"))
         .args(["--target", "web", "--no-typescript", "--out-dir"])
-        .arg(&dist));
+        .arg(dist));
     for script in ["background.js", "page.js"] {
         std::fs::copy(root.join("extension").join(script), dist.join(script)).unwrap();
     }

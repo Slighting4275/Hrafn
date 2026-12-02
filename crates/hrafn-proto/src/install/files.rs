@@ -20,27 +20,38 @@ impl Change {
     }
 }
 
+enum Previous {
+    Missing,
+    File(Vec<u8>, fs::Permissions),
+    #[cfg(unix)]
+    Link(PathBuf),
+}
+
 /// Check every destination and remember the changed files before swapping any.
 /// On an ordinary write failure restore the files already changed. The saved
 /// release still allows recovery after a process or machine interruption.
-pub(super) fn install(changes: Vec<Change>) -> Result<(), String> {
+pub(super) fn install(changes: Vec<Change>, manual: bool) -> Result<(), String> {
     let mut writes = Vec::new();
     let mut remaining = PACKAGE_LIMIT;
     for change in changes {
-        let previous = snapshot(&change.target, remaining)
+        let previous = snapshot(&change.target, remaining, manual)
             .map_err(|e| format!("check {}: {e}", change.target.display()))?;
-        if previous.as_deref() == Some(change.bytes.as_slice()) {
-            continue;
+        if let Previous::File(bytes, mode) = &previous {
+            if bytes == &change.bytes && executable_ready(mode, change.executable) {
+                continue;
+            }
+            remaining -= bytes.len() as u64;
         }
-        remaining -= previous.as_ref().map_or(0, |bytes| bytes.len() as u64);
         writes.push((change, previous));
     }
     for (index, (change, _)) in writes.iter().enumerate() {
-        if let Err(error) = replace(&change.target, &change.bytes, change.executable) {
-            let mut failure = error;
+        if let Err(error) =
+            write_replacement(&change.target, &change.bytes, change.executable, None)
+        {
+            let mut failure = format!("replace {}: {error}", change.target.display());
             for (changed, previous) in writes[..=index].iter().rev() {
-                if let Err(error) = restore(changed, previous.as_deref()) {
-                    failure.push_str(&format!("; rollback: {error}"));
+                if let Err(error) = restore(changed, previous) {
+                    failure.push_str(&format!("; rollback {}: {error}", changed.target.display()));
                 }
             }
             return Err(failure);
@@ -49,23 +60,58 @@ pub(super) fn install(changes: Vec<Change>) -> Result<(), String> {
     Ok(())
 }
 
-fn snapshot(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+fn snapshot(path: &Path, limit: u64, _manual: bool) -> io::Result<Previous> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => read_limited(path, limit).map(Some),
+        Ok(meta) if meta.is_file() => Ok(Previous::File(
+            read_limited(path, limit)?,
+            meta.permissions(),
+        )),
+        #[cfg(unix)]
+        Ok(meta) if _manual && meta.is_symlink() => Ok(Previous::Link(fs::read_link(path)?)),
         Ok(_) => Err(io::Error::other("destination is not a regular file")),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Previous::Missing),
         Err(e) => Err(e),
     }
 }
 
-fn restore(change: &Change, previous: Option<&[u8]>) -> Result<(), String> {
-    if let Some(bytes) = previous {
-        replace(&change.target, bytes, change.executable)
-    } else if matches(&change.target, &change.bytes).unwrap_or(false) {
-        remove_if_present(&change.target)
-            .map_err(|e| format!("remove {}: {e}", change.target.display()))
-    } else {
-        Ok(())
+fn executable_ready(mode: &fs::Permissions, executable: bool) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        !executable || mode.mode() & 0o100 != 0
+    }
+    #[cfg(windows)]
+    {
+        let _ = (mode, executable);
+        true
+    }
+}
+
+fn restore(change: &Change, previous: &Previous) -> io::Result<()> {
+    let target = &change.target;
+    match previous {
+        Previous::Missing if matches(target, &change.bytes).unwrap_or(false) => {
+            remove_if_present(target)
+        }
+        Previous::Missing => Ok(()),
+        Previous::File(bytes, permissions) => {
+            if matches(target, bytes).unwrap_or(false)
+                && fs::metadata(target)?.permissions() == *permissions
+            {
+                return Ok(());
+            }
+            write_replacement(target, bytes, change.executable, Some(permissions))
+        }
+        #[cfg(unix)]
+        Previous::Link(path) => {
+            if fs::read_link(target).is_ok_and(|current| current == *path) {
+                return Ok(());
+            }
+            let staged = with_suffix(target, ".hrafn-part");
+            remove_if_present(&staged)?;
+            std::os::unix::fs::symlink(path, &staged)?;
+            swap(&staged, target)
+        }
     }
 }
 
@@ -105,35 +151,48 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 pub fn replace(target: &Path, bytes: &[u8], executable: bool) -> Result<(), String> {
     let apply = || -> io::Result<()> {
-        if matches(target, bytes)? {
+        if matches(target, bytes)?
+            && executable_ready(&fs::metadata(target)?.permissions(), executable)
+        {
             return Ok(());
         }
-        fs::create_dir_all(
-            target
-                .parent()
-                .ok_or_else(|| io::Error::other("missing installation directory"))?,
-        )?;
-        let staged = with_suffix(target, ".hrafn-part");
-        remove_if_present(&staged)?;
-        let mut options = OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(if executable { 0o755 } else { 0o600 });
-        }
-        #[cfg(windows)]
-        let _ = executable;
-        let mut file = options.open(&staged)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        swap(&staged, target)?;
-        #[cfg(unix)]
-        File::open(target.parent().unwrap())?.sync_all()?;
-        Ok(())
+        write_replacement(target, bytes, executable, None)
     };
     apply().map_err(|e| format!("replace {}: {e}", target.display()))
+}
+
+fn write_replacement(
+    target: &Path,
+    bytes: &[u8],
+    executable: bool,
+    permissions: Option<&fs::Permissions>,
+) -> io::Result<()> {
+    let directory = target
+        .parent()
+        .ok_or_else(|| io::Error::other("missing installation directory"))?;
+    fs::create_dir_all(directory)?;
+    let staged = with_suffix(target, ".hrafn-part");
+    remove_if_present(&staged)?;
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(if executable { 0o755 } else { 0o600 });
+    }
+    #[cfg(windows)]
+    let _ = executable;
+    let mut file = options.open(&staged)?;
+    file.write_all(bytes)?;
+    if let Some(mode) = permissions {
+        file.set_permissions(mode.clone())?;
+    }
+    file.sync_all()?;
+    drop(file);
+    swap(&staged, target)?;
+    #[cfg(unix)]
+    File::open(directory)?.sync_all()?;
+    Ok(())
 }
 
 #[cfg(unix)]

@@ -95,51 +95,39 @@ fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-struct Layout {
-    install: InstallLayout,
+fn installed_layout() -> Result<InstallLayout, String> {
+    if !cfg!(target_arch = "x86_64") {
+        return Err("the automatic update channel currently requires x86-64".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if unsafe { libc::geteuid() } == 0 {
+            return Err("run Hrafn's updater as your regular user".into());
+        }
+        Ok(InstallLayout::linux(&absolute_env("HOME")?))
+    }
+    #[cfg(windows)]
+    {
+        absolute_env("LOCALAPPDATA")?;
+        Ok(InstallLayout::windows(&paths::install_dir()))
+    }
 }
 
-impl Layout {
-    fn installed() -> Result<Self, String> {
-        if !cfg!(target_arch = "x86_64") {
-            return Err("the automatic update channel currently requires x86-64".into());
-        }
-        #[cfg(target_os = "linux")]
-        let install = {
-            if unsafe { libc::geteuid() } == 0 {
-                return Err("run Hrafn's updater as your regular user".into());
-            }
-            InstallLayout::linux(&absolute_env("HOME")?)
-        };
-        #[cfg(windows)]
-        let install = {
-            absolute_env("LOCALAPPDATA")?;
-            InstallLayout::windows(&paths::install_dir())
-        };
-        Ok(Self { install })
+fn read_release(layout: &InstallLayout, name: &str) -> Result<Option<Release>, String> {
+    match install::read_limited(&layout.state.join(name), MANIFEST_LIMIT) {
+        Ok(bytes) => Release::parse(&bytes).map(Some),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("read {name}: {e}")),
     }
+}
 
-    fn read_release(&self, name: &str) -> Result<Option<Release>, String> {
-        match install::read_limited(&self.install.state.join(name), MANIFEST_LIMIT) {
-            Ok(bytes) => Release::parse(&bytes).map(Some),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("read {name}: {e}")),
-        }
-    }
+fn installed_build(layout: &InstallLayout) -> Result<u64, String> {
+    Ok(read_release(layout, INSTALLED)?
+        .map_or(binary_build(), |release| release.build.max(binary_build())))
+}
 
-    fn installed_build(&self) -> Result<u64, String> {
-        Ok(self
-            .read_release(INSTALLED)?
-            .map_or(binary_build(), |release| release.build.max(binary_build())))
-    }
-
-    fn save(&self, name: &str, data: &[u8]) -> Result<(), String> {
-        install::replace(&self.install.state.join(name), data, false)
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.install.state.join(ENABLED).is_file()
-    }
+fn is_enabled(layout: &InstallLayout) -> bool {
+    layout.state.join(ENABLED).is_file()
 }
 
 fn binary_build() -> u64 {
@@ -183,8 +171,8 @@ fn remote_release() -> Result<Release, String> {
     )?)
 }
 
-fn current(layout: &Layout, release: &Release) -> Result<bool, String> {
-    if let Some(recorded) = layout.read_release(INSTALLED)?
+fn current(layout: &InstallLayout, release: &Release) -> Result<bool, String> {
+    if let Some(recorded) = read_release(layout, INSTALLED)?
         && recorded.build == release.build
         && recorded.commit != release.commit
     {
@@ -195,37 +183,37 @@ fn current(layout: &Layout, release: &Release) -> Result<bool, String> {
     {
         return Err("the update channel reused the installed binary's build number".into());
     }
-    Ok(release.build <= layout.installed_build()?)
+    Ok(release.build <= installed_build(layout)?)
 }
 
 fn update(
-    layout: &Layout,
     transaction: &InstallTransaction<'_>,
     release: impl FnOnce() -> Result<Release, String>,
     fetch: impl Fn(&Release) -> Result<Vec<u8>, String>,
 ) -> Result<String, String> {
+    let layout = transaction.layout();
     // Finish a fully downloaded update first, even when offline. The marker is
     // written after the ZIP and removed after all files and the installed record.
-    let blocked = if let Some(pending) = layout.read_release(PENDING)? {
-        let installed = layout.read_release(INSTALLED)?;
+    let blocked = if let Some(pending) = read_release(layout, PENDING)? {
+        let installed = read_release(layout, INSTALLED)?;
         if pending.build >= binary_build()
             && installed.is_none_or(|release| pending.build > release.build)
         {
-            match resume(layout, transaction, &pending, &fetch) {
+            match resume(transaction, &pending, &fetch) {
                 Ok(result) => return Ok(result),
                 Err(error) => Some((pending.build, error)),
             }
         } else {
-            clear_pending(layout)?;
+            transaction.clear_pending()?;
             None
         }
     } else {
         None
     };
-    if blocked.is_none() && !layout.install.package.cli.is_file() {
+    if blocked.is_none() && !layout.package.cli.is_file() {
         return Err(format!(
             "install Hrafn at {} first",
-            layout.install.package.cli.display()
+            layout.package.cli.display()
         ));
     }
     let release = match (release(), blocked) {
@@ -238,81 +226,48 @@ fn update(
     if current(layout, &release)? {
         return Ok(format!(
             "Already up to date (installed main build {}).",
-            layout.installed_build()?
+            installed_build(layout)?
         ));
     }
     let archive = fetch(&release)?;
     release.verify(&archive)?;
     // Validate every required ZIP entry before recording work or changing files.
-    let changes = files::changes(&layout.install.package, &archive)?;
-    layout.save(ARCHIVE, &archive)?;
-    layout.save(
-        PENDING,
-        &serde_json::to_vec(&release).map_err(|e| e.to_string())?,
-    )?;
-    install_changes(layout, transaction, &release, changes)
+    let changes = files::changes(&layout.package, &archive)?;
+    let manifest = serde_json::to_vec(&release).map_err(|e| e.to_string())?;
+    transaction.stage_update(&manifest, &archive)?;
+    transaction.install_update(changes, &manifest)?;
+    Ok(format!("Installed {}.", release.label()))
 }
 
 fn resume(
-    layout: &Layout,
     transaction: &InstallTransaction<'_>,
     release: &Release,
     fetch: impl Fn(&Release) -> Result<Vec<u8>, String>,
 ) -> Result<String, String> {
-    let archive = match install::read_limited(&layout.install.state.join(ARCHIVE), PACKAGE_LIMIT) {
+    let layout = transaction.layout();
+    let archive = match install::read_limited(&layout.state.join(ARCHIVE), PACKAGE_LIMIT) {
         Ok(bytes) if release.verify(&bytes).is_ok() => bytes,
         _ => {
             let bytes = fetch(release)?;
             release.verify(&bytes)?;
-            layout.save(ARCHIVE, &bytes)?;
+            transaction.save_state(ARCHIVE, &bytes)?;
             bytes
         }
     };
-    install_changes(
-        layout,
-        transaction,
-        release,
-        files::changes(&layout.install.package, &archive)?,
-    )
-}
-
-fn install_changes(
-    layout: &Layout,
-    transaction: &InstallTransaction<'_>,
-    release: &Release,
-    changes: Vec<install::Change>,
-) -> Result<String, String> {
-    transaction.apply(changes)?;
-    layout.save(
-        INSTALLED,
-        &serde_json::to_vec(release).map_err(|e| e.to_string())?,
-    )?;
-    clear_pending(layout)?;
+    let manifest = serde_json::to_vec(release).map_err(|e| e.to_string())?;
+    transaction.install_update(files::changes(&layout.package, &archive)?, &manifest)?;
     Ok(format!("Installed {}.", release.label()))
 }
 
-fn clear_pending(layout: &Layout) -> Result<(), String> {
-    for name in [PENDING, ARCHIVE] {
-        install::remove_if_present(&layout.install.state.join(name))
-            .map_err(|e| format!("remove {name}: {e}"))?;
-    }
-    Ok(())
-}
-
-fn print_host_status(layout: &Layout) {
+fn print_host_status(layout: &InstallLayout) {
     #[cfg(windows)]
     let _ = layout;
     #[cfg(target_os = "linux")]
-    if !layout.install.state.join(PENDING).exists()
-        && let Ok(staged) = install::read_limited(&layout.install.package.host, PACKAGE_LIMIT)
+    if !layout.state.join(PENDING).exists()
+        && let Ok(staged) = install::read_limited(&layout.package.host, PACKAGE_LIMIT)
         && !install::matches(&paths::system_host(), &staged).unwrap_or(false)
     {
-        let staged = layout
-            .install
-            .package
-            .host
-            .to_string_lossy()
-            .replace('\'', "'\\''");
+        let staged = layout.package.host.to_string_lossy().replace('\'', "'\\''");
         println!("A newer Linux browser host is staged. To update the system host, run:");
         println!(
             "  sudo install -D -m 755 -- '{staged}' '{}'",
@@ -322,31 +277,31 @@ fn print_host_status(layout: &Layout) {
     }
 }
 
-fn status(layout: &Layout) -> Result<(), String> {
+fn status(layout: &InstallLayout) -> Result<(), String> {
     println!(
         "Automatic updates: {}.",
-        if layout.is_enabled() && schedule::is_registered() {
+        if is_enabled(layout) && schedule::is_registered() {
             "enabled"
         } else {
             "disabled"
         }
     );
-    if let Some(installed) = layout.read_release(INSTALLED)? {
+    if let Some(installed) = read_release(layout, INSTALLED)? {
         println!("Last automatic installation: {}.", installed.label());
-    } else if layout.installed_build()? != 0 {
-        println!("Installed main build {}.", layout.installed_build()?);
+    } else if installed_build(layout)? != 0 {
+        println!("Installed main build {}.", installed_build(layout)?);
     }
-    if let Some(pending) = layout.read_release(PENDING)? {
+    if let Some(pending) = read_release(layout, PENDING)? {
         println!("Pending: {}.", pending.label());
     }
-    if let Ok(result) = fs::read_to_string(layout.install.state.join(LAST_RESULT)) {
+    if let Ok(result) = fs::read_to_string(layout.state.join(LAST_RESULT)) {
         println!("Last check: {}", result.trim());
     }
     print_host_status(layout);
     Ok(())
 }
 
-fn run_command(layout: &Layout, command: &str) -> Result<(), String> {
+fn run_command(layout: &InstallLayout, command: &str) -> Result<(), String> {
     match command {
         "status" => status(layout),
         "check" => {
@@ -354,7 +309,7 @@ fn run_command(layout: &Layout, command: &str) -> Result<(), String> {
             if current(layout, &release)? {
                 println!(
                     "Already up to date (installed main build {}).",
-                    layout.installed_build()?
+                    installed_build(layout)?
                 );
             } else {
                 println!(
@@ -365,15 +320,15 @@ fn run_command(layout: &Layout, command: &str) -> Result<(), String> {
             Ok(())
         }
         "enable" => {
-            if !layout.install.package.cli.is_file() {
+            if !layout.package.cli.is_file() {
                 return Err(format!(
                     "install Hrafn at {} first",
-                    layout.install.package.cli.display()
+                    layout.package.cli.display()
                 ));
             }
-            let _lock = layout.install.lock()?;
-            schedule::enable(&layout.install)?;
-            if let Err(error) = layout.save(ENABLED, b"enabled\n") {
+            let transaction = layout.lock()?;
+            schedule::enable(layout)?;
+            if let Err(error) = transaction.save_state(ENABLED, b"enabled\n") {
                 let _ = schedule::disable();
                 return Err(error);
             }
@@ -383,10 +338,9 @@ fn run_command(layout: &Layout, command: &str) -> Result<(), String> {
             Ok(())
         }
         "disable" => {
-            let _lock = layout.install.lock()?;
-            if layout.is_enabled() {
-                install::remove_if_present(&layout.install.state.join(ENABLED))
-                    .map_err(|e| e.to_string())?;
+            let transaction = layout.lock()?;
+            if is_enabled(layout) {
+                transaction.clear_state(ENABLED)?;
                 schedule::disable().map_err(|e| {
                     format!("updates disabled, but could not remove the schedule: {e}")
                 })?;
@@ -395,18 +349,18 @@ fn run_command(layout: &Layout, command: &str) -> Result<(), String> {
             Ok(())
         }
         "now" | "_scheduled" => {
-            let transaction = layout.install.lock()?;
-            if command == "_scheduled" && !layout.is_enabled() {
+            let transaction = layout.lock()?;
+            if command == "_scheduled" && !is_enabled(layout) {
                 return Ok(());
             }
-            let result = update(layout, &transaction, remote_release, |release| {
+            let result = update(&transaction, remote_release, |release| {
                 download(&release.package_url(), release.package().size)
             });
             let message = match &result {
                 Ok(message) => message.clone(),
                 Err(error) => format!("Update failed: {error}"),
             };
-            layout.save(LAST_RESULT, message.as_bytes())?;
+            transaction.save_state(LAST_RESULT, message.as_bytes())?;
             if result.is_ok() {
                 println!("{message}");
             }
@@ -421,7 +375,7 @@ pub fn run(args: &[String]) -> i32 {
     let result = if args.len() > 1 {
         Err("usage: hrafn update [status|enable|disable|check|now]".into())
     } else {
-        Layout::installed()
+        installed_layout()
             .and_then(|layout| run_command(&layout, args.first().map_or("status", String::as_str)))
     };
     match result {

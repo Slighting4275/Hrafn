@@ -119,8 +119,32 @@ pub struct InstallTransaction<'a> {
 }
 
 impl InstallTransaction<'_> {
-    pub fn apply(&self, changes: Vec<Change>) -> Result<(), String> {
-        files::install(changes)
+    pub fn layout(&self) -> &InstallLayout {
+        self.layout
+    }
+
+    pub fn save_state(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        replace(&self.layout.state.join(name), bytes, false)
+    }
+
+    pub fn clear_state(&self, name: &str) -> Result<(), String> {
+        remove_if_present(&self.layout.state.join(name)).map_err(|e| format!("remove {name}: {e}"))
+    }
+
+    pub fn stage_update(&self, manifest: &[u8], archive: &[u8]) -> Result<(), String> {
+        self.save_state(ARCHIVE, archive)?;
+        self.save_state(PENDING, manifest)
+    }
+
+    pub fn clear_pending(&self) -> Result<(), String> {
+        self.clear_state(PENDING)?;
+        self.clear_state(ARCHIVE)
+    }
+
+    pub fn install_update(&self, changes: Vec<Change>, manifest: &[u8]) -> Result<(), String> {
+        files::install(changes, false)?;
+        self.save_state(INSTALLED, manifest)?;
+        self.clear_pending()
     }
 
     /// All source files are checked before replacement. Manual installation
@@ -135,12 +159,11 @@ impl InstallTransaction<'_> {
         collect_extension(&source.chromium, &dest.chromium, &mut changes)?;
         collect_extension(&source.firefox, &dest.firefox, &mut changes)?;
         changes.push(copy(&source.cli, &dest.cli, true)?);
-        self.apply(changes)?;
+        files::install(changes, true)?;
 
-        let state = &self.layout.state;
-        for name in [PENDING, ARCHIVE, INSTALLED, LAST_RESULT] {
-            remove_if_present(&state.join(name)).map_err(|e| format!("reset {name}: {e}"))?;
-        }
+        self.clear_pending()?;
+        self.clear_state(INSTALLED)?;
+        self.clear_state(LAST_RESULT)?;
         if matches!(self.layout.platform, Platform::Linux) {
             remove_if_present(&dest.host).map_err(|e| format!("reset staged system host: {e}"))?;
         }

@@ -159,21 +159,19 @@ impl InstallTransaction<'_> {
         collect_extension(&source.chromium, &dest.chromium, &mut changes)?;
         collect_extension(&source.firefox, &dest.firefox, &mut changes)?;
         changes.push(copy(&source.cli, &dest.cli, true)?);
-        files::install(changes, true)?;
-
-        self.clear_pending()?;
-        self.clear_state(INSTALLED)?;
-        self.clear_state(LAST_RESULT)?;
-        if matches!(self.layout.platform, Platform::Linux) {
-            remove_if_present(&dest.host).map_err(|e| format!("reset staged system host: {e}"))?;
+        for name in [PENDING, ARCHIVE, INSTALLED, LAST_RESULT] {
+            changes.push(Change::remove(self.layout.state.join(name)));
         }
-        Ok(())
+        if matches!(self.layout.platform, Platform::Linux) {
+            changes.push(Change::remove(dest.host.clone()));
+        }
+        files::install(changes, true)
     }
 }
 
 fn copy(source: &Path, target: &Path, executable: bool) -> Result<Change, String> {
-    let bytes = read_limited(source, PACKAGE_LIMIT)
-        .map_err(|e| format!("read packaged file {}: {e}", source.display()))?;
+    let bytes =
+        fs::read(source).map_err(|e| format!("read packaged file {}: {e}", source.display()))?;
     Ok(Change::new(target.to_path_buf(), bytes, executable))
 }
 

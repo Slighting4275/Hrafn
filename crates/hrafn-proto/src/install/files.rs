@@ -1,4 +1,3 @@
-use super::PACKAGE_LIMIT;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -6,16 +5,38 @@ use std::path::{Path, PathBuf};
 
 pub struct Change {
     target: PathBuf,
-    bytes: Vec<u8>,
-    executable: bool,
+    replacement: Option<(Vec<u8>, bool)>,
 }
 
 impl Change {
     pub fn new(target: PathBuf, bytes: Vec<u8>, executable: bool) -> Self {
         Self {
             target,
-            bytes,
-            executable,
+            replacement: Some((bytes, executable)),
+        }
+    }
+
+    pub(super) fn remove(target: PathBuf) -> Self {
+        Self {
+            target,
+            replacement: None,
+        }
+    }
+
+    fn apply(&self) -> io::Result<()> {
+        match &self.replacement {
+            Some((bytes, executable)) => write_replacement(&self.target, bytes, *executable, None),
+            None => remove_if_present(&self.target),
+        }
+    }
+
+    fn is_current(&self, previous: &Previous) -> bool {
+        match (&self.replacement, previous) {
+            (Some((bytes, executable)), Previous::File(old_bytes, mode)) => {
+                bytes == old_bytes && executable_ready(mode, *executable)
+            }
+            (None, Previous::Missing) => true,
+            _ => false,
         }
     }
 }
@@ -32,23 +53,17 @@ enum Previous {
 /// release still allows recovery after a process or machine interruption.
 pub(super) fn install(changes: Vec<Change>, manual: bool) -> Result<(), String> {
     let mut writes = Vec::new();
-    let mut remaining = PACKAGE_LIMIT;
     for change in changes {
-        let previous = snapshot(&change.target, remaining, manual)
+        let previous = snapshot(&change.target, manual)
             .map_err(|e| format!("check {}: {e}", change.target.display()))?;
-        if let Previous::File(bytes, mode) = &previous {
-            if bytes == &change.bytes && executable_ready(mode, change.executable) {
-                continue;
-            }
-            remaining -= bytes.len() as u64;
+        if change.is_current(&previous) {
+            continue;
         }
         writes.push((change, previous));
     }
     for (index, (change, _)) in writes.iter().enumerate() {
-        if let Err(error) =
-            write_replacement(&change.target, &change.bytes, change.executable, None)
-        {
-            let mut failure = format!("replace {}: {error}", change.target.display());
+        if let Err(error) = change.apply() {
+            let mut failure = format!("change {}: {error}", change.target.display());
             for (changed, previous) in writes[..=index].iter().rev() {
                 if let Err(error) = restore(changed, previous) {
                     failure.push_str(&format!("; rollback {}: {error}", changed.target.display()));
@@ -60,12 +75,9 @@ pub(super) fn install(changes: Vec<Change>, manual: bool) -> Result<(), String> 
     Ok(())
 }
 
-fn snapshot(path: &Path, limit: u64, _manual: bool) -> io::Result<Previous> {
+fn snapshot(path: &Path, _manual: bool) -> io::Result<Previous> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => Ok(Previous::File(
-            read_limited(path, limit)?,
-            meta.permissions(),
-        )),
+        Ok(meta) if meta.is_file() => Ok(Previous::File(fs::read(path)?, meta.permissions())),
         #[cfg(unix)]
         Ok(meta) if _manual && meta.is_symlink() => Ok(Previous::Link(fs::read_link(path)?)),
         Ok(_) => Err(io::Error::other("destination is not a regular file")),
@@ -90,17 +102,21 @@ fn executable_ready(mode: &fs::Permissions, executable: bool) -> bool {
 fn restore(change: &Change, previous: &Previous) -> io::Result<()> {
     let target = &change.target;
     match previous {
-        Previous::Missing if matches(target, &change.bytes).unwrap_or(false) => {
-            remove_if_present(target)
+        Previous::Missing => {
+            if let Some((bytes, _)) = &change.replacement
+                && matches(target, bytes).unwrap_or(false)
+            {
+                remove_if_present(target)?;
+            }
+            Ok(())
         }
-        Previous::Missing => Ok(()),
         Previous::File(bytes, permissions) => {
             if matches(target, bytes).unwrap_or(false)
                 && fs::metadata(target)?.permissions() == *permissions
             {
                 return Ok(());
             }
-            write_replacement(target, bytes, change.executable, Some(permissions))
+            write_replacement(target, bytes, false, Some(permissions))
         }
         #[cfg(unix)]
         Previous::Link(path) => {

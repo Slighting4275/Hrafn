@@ -286,6 +286,18 @@ fn manual_install_rolls_back_and_then_supersedes_a_staged_update() {
     assert!(read_release(layout, PENDING).unwrap().is_some());
 
     fs::remove_dir(&blocked).unwrap();
+    let blocked_state = layout.state.join(LAST_RESULT);
+    fs::create_dir(&blocked_state).unwrap();
+    assert!(
+        transaction
+            .install_manual(&source)
+            .unwrap_err()
+            .contains(LAST_RESULT)
+    );
+    assert_eq!(fs::read_to_string(&installed.cli).unwrap(), "old hrafn");
+    assert!(read_release(layout, PENDING).unwrap().is_some());
+    fs::remove_dir(&blocked_state).unwrap();
+
     transaction.install_manual(&source).unwrap();
     assert!(read_release(layout, PENDING).unwrap().is_none());
     assert!(!layout.state.join(ARCHIVE).exists());
@@ -322,5 +334,15 @@ fn manual_install_rolls_back_and_then_supersedes_a_staged_update() {
         transaction.install_manual(&source).unwrap();
         assert!(fs::symlink_metadata(&installed.cli).unwrap().is_file());
         assert_eq!(fs::read_to_string(&original).unwrap(), "keep this program");
+
+        let size = PACKAGE_LIMIT + 1;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&source.cli)
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+        transaction.install_manual(&source).unwrap();
+        assert_eq!(fs::metadata(&installed.cli).unwrap().len(), size);
     }
 }

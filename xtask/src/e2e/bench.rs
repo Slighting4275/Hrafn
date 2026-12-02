@@ -27,8 +27,8 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> i32 {
             return 2;
         }
     };
-    run_with_fixture(true, |c, site, session| {
-        match benchmark(c, site, session.path(), samples) {
+    run_with_fixture(true, |c| {
+        match benchmark(c, c.session.site(), c.session.path(), samples) {
             Ok(()) => 0,
             Err(error) => {
                 eprintln!("benchmark failed: {error}");

@@ -1,57 +1,80 @@
-//! Owns the browser, its profile, and the native-host registration of one E2E run.
+//! Owns the process, profile, HTTP worker, and native host endpoint of one E2E run.
+
+mod chromium;
+#[cfg(unix)]
+mod firefox;
+mod site;
 
 use super::interrupt::Interrupt;
 use super::process::BrowserProcess;
-use std::fs::{self, DirBuilder, File};
+use site::TestSite;
+use std::fs::{self, DirBuilder};
 use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-pub(super) struct BrowserSession {
-    browser: Option<BrowserProcess>,
-    work: WorkDir,
+#[derive(Clone, Copy)]
+enum Kind {
+    Chromium,
+    #[cfg(unix)]
+    Firefox,
 }
 
-impl BrowserSession {
-    pub(super) fn start(
-        base: &Path,
-        brave: &str,
-        host: Option<&Path>,
-        timeout: Duration,
-        interrupt: &Interrupt,
-    ) -> Result<Self, String> {
-        Self::start_with(base, timeout, interrupt, |session| {
-            session.launch(brave, host)
-        })
-    }
+pub(super) struct BrowserSession<'a> {
+    browser: Option<BrowserProcess>,
+    site: TestSite,
+    work: WorkDir,
+    socket: PathBuf,
+    cli: PathBuf,
+    interrupt: &'a Interrupt,
+    kind: Kind,
+}
 
-    fn start_with(
+impl<'a> BrowserSession<'a> {
+    fn start(
         base: &Path,
-        timeout: Duration,
-        interrupt: &Interrupt,
-        launch: impl FnOnce(&Self) -> Result<BrowserProcess, String>,
+        kind: Kind,
+        interrupt: &'a Interrupt,
+        serve: impl FnOnce(&tiny_http::Server) + Send + 'static,
+        launch: impl FnOnce(&mut Self) -> Result<(), String>,
     ) -> Result<Self, String> {
         interrupt.checkpoint();
+        let work =
+            WorkDir::create(base).map_err(|e| format!("create browser test directory: {e}"))?;
+        let socket = socket_path(&work.path);
+        let cli = match kind {
+            Kind::Chromium => work
+                .path
+                .join(format!("hrafn{}", std::env::consts::EXE_SUFFIX)),
+            #[cfg(unix)]
+            Kind::Firefox => crate::cli_binary(),
+        };
         let mut session = Self {
             browser: None,
-            work: WorkDir::create(base)
-                .map_err(|e| format!("create browser test directory: {e}"))?,
+            site: TestSite::start(serve)?,
+            work,
+            socket,
+            cli,
+            interrupt,
+            kind,
         };
-        session.browser = Some(launch(&session)?);
-        session.wait_for_host(timeout, interrupt)?;
+        launch(&mut session)?;
+        session.wait_for_host()?;
         Ok(session)
     }
 
-    #[cfg(unix)]
-    pub(super) fn spawn_in(work: WorkDir, command: &mut Command) -> io::Result<Self> {
-        let browser = BrowserProcess::spawn(command)?;
-        Ok(Self { browser: Some(browser), work })
+    fn spawn(&mut self, command: &mut Command) -> io::Result<()> {
+        self.browser = Some(BrowserProcess::spawn(
+            command.env("HRAFN_SOCKET", &self.socket),
+        )?);
+        Ok(())
     }
 
+    #[cfg(unix)]
     pub(super) fn keep_profile(&mut self) {
         self.work.keep = true;
     }
@@ -60,161 +83,133 @@ impl BrowserSession {
         &self.work.path
     }
 
-    pub(super) fn socket(&self) -> PathBuf {
-        #[cfg(unix)]
-        return self.path().join("hrafn.sock");
-        #[cfg(windows)]
-        return PathBuf::from(format!(r"\\.\pipe\{}", self.path().file_name().unwrap().to_string_lossy()));
+    pub(super) fn site(&self) -> &str {
+        self.site.url()
     }
 
-    pub(super) fn cli(&self) -> PathBuf {
-        self.path().join(format!("hrafn{}", std::env::consts::EXE_SUFFIX))
+    pub(super) fn output(&self, args: &[&str]) -> io::Result<Output> {
+        self.interrupt.output(
+            Command::new(&self.cli)
+                .args(args)
+                .env("HRAFN_SOCKET", &self.socket),
+        )
     }
 
+    // Also used by the disconnected CLI check, while the endpoint and CLI are
+    // still available in the fixture's work directory.
     pub(super) fn stop(&mut self) -> io::Result<()> {
         if let Some(browser) = self.browser.take() {
             let pid = browser.id();
             if let Err(error) = browser.stop() {
-                self.keep_profile();
-                return Err(io::Error::new(error.kind(), format!(
-                    "could not stop the test browser (pid {pid}): {error}. Profile kept at {}",
-                    self.path().display(),
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    fn launch(&self, brave: &str, host: Option<&Path>) -> Result<BrowserProcess, String> {
-        let profile = self.path().join("profile");
-        fs::create_dir(&profile).map_err(|e| format!("create test profile: {e}"))?;
-
-        let ext = self.path().join("ext");
-        #[cfg(unix)]
-        self.install_fixture(host, &profile, &ext)?;
-        #[cfg(windows)]
-        self.install_fixture(host, &ext)?;
-        let fixture = self.path().join("extension-frame-fixture");
-        super::extension_frame_fixture(&fixture);
-        let extensions = format!("{},{}", ext.display(), fixture.display());
-        let log = File::create(self.path().join("brave.log"))
-            .map_err(|e| format!("create browser log: {e}"))?;
-
-        let mut command = Command::new(brave);
-        command.arg(format!("--user-data-dir={}", profile.display()))
-            .arg(format!("--load-extension={extensions}"))
-            .arg(format!("--disable-extensions-except={extensions}"))
-            .args([
-                "--headless=new",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-features=DisableLoadExtensionCommandLineSwitch",
-                "--window-size=1280,900",
-                "about:blank",
-            ])
-            .env("HRAFN_SOCKET", self.socket())
-            .stdout(Stdio::null())
-            .stderr(log);
-        #[cfg(unix)]
-        command.env("CHROME_CONFIG_HOME", self.path().join("config"))
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY");
-        BrowserProcess::spawn(&mut command)
-            .map_err(|e| format!("start Brave at {brave} (set BRAVE_BIN if needed): {e}"))
-    }
-
-    #[cfg(unix)]
-    fn install_fixture(&self, host: Option<&Path>, profile: &Path, ext: &Path) -> Result<(), String> {
-        crate::install_program(&crate::cli_binary(), &self.cli());
-        let local_host = self.path().join("hrafn-host");
-        let host = match host {
-            Some(host) => host,
-            None => {
-                crate::install_program(&crate::host_binary(), &local_host);
-                &local_host
-            }
-        };
-
-        // Brave looks up native hosts in its standard config directory
-        // independently of --user-data-dir; Chromium 158 looks in the
-        // --user-data-dir instead. Give the test its own config and register
-        // the host in both, for Brave, Chromium and Chrome, so BRAVE_BIN can
-        // name any of them.
-        let config = self.path().join("config");
-        let registrations = ["BraveSoftware/Brave-Browser", "chromium", "google-chrome"]
-            .map(|dir| config.join(dir))
-            .into_iter()
-            .chain([profile.to_path_buf()]);
-        for dir in registrations {
-            let registration = dir.join("NativeMessagingHosts");
-            fs::create_dir_all(&registration)
-                .map_err(|e| format!("create test host directory: {e}"))?;
-            fs::write(
-                registration.join("com.hrafn.host.json"),
-                crate::host_manifest(host),
-            )
-            .map_err(|e| format!("register test host: {e}"))?;
-        }
-
-        crate::package_extension(ext);
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    fn install_fixture(&self, package: Option<&Path>, ext: &Path) -> Result<(), String> {
-        let package = package.expect("Windows test takes a Windows release package");
-        let installed = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .ok_or("LOCALAPPDATA is not set")?
-            .join("Programs/hrafn");
-        for name in ["hrafn.exe", "hrafn-host.exe"] {
-            let expected = fs::read(package.join(name)).map_err(|error| format!("read {name} from test package: {error}"))?;
-            if !fs::read(installed.join(name)).is_ok_and(|contents| contents == expected) {
-                return Err(format!("Install this build in the Windows test account with {} setup --install-only",
-                    package.join("hrafn.exe").display()));
-            }
-        }
-        fs::copy(package.join("hrafn.exe"), self.cli()).map_err(|error| error.to_string())?;
-        crate::copy_extension(&package.join("extension"), ext).map_err(|error| error.to_string())?;
-        Ok(())
-    }
-
-    fn wait_for_host(&mut self, timeout: Duration, interrupt: &Interrupt) -> Result<(), String> {
-        let started = Instant::now();
-        let socket = self.socket();
-        let browser = self.browser.as_mut().expect("browser launched");
-        while !endpoint_ready(&socket) {
-            interrupt.checkpoint();
-            let exited =
-                browser.exited().map_err(|e| format!("check test browser: {e}"))?;
-            if exited || started.elapsed() >= timeout {
-                #[cfg(unix)]
-                let host_log = fs::read_to_string(socket.with_extension("log")).unwrap_or_default();
-                #[cfg(windows)]
-                let host_log = std::env::var_os("LOCALAPPDATA").and_then(|app_data| {
-                    let log = format!("{}.log", socket.file_name()?.to_string_lossy());
-                    fs::read_to_string(PathBuf::from(app_data).join("Programs/hrafn/logs").join(log)).ok()
-                }).unwrap_or_default();
-                let browser_log =
-                    fs::read_to_string(self.path().join("brave.log")).unwrap_or_default();
-                let mut tail: Vec<_> = browser_log.lines().rev().take(30).collect();
-                tail.reverse();
-                return Err(format!(
-                    "the browser never started the host ({})\nhost log:\n{host_log}\nbrowser stderr (tail):\n{}",
-                    if exited {
-                        "browser exited"
-                    } else {
-                        "timed out"
-                    },
-                    tail.join("\n")
+                self.work.keep = true;
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "could not stop the test browser (pid {pid}): {error}. Profile kept at {}",
+                        self.path().display(),
+                    ),
                 ));
             }
-            std::thread::sleep(Duration::from_millis(100));
         }
-        interrupt.checkpoint();
-        eprintln!("host connected after {:?}", started.elapsed());
         Ok(())
     }
+
+    fn log_path(&self) -> PathBuf {
+        self.path().join(match self.kind {
+            Kind::Chromium => "brave.log",
+            #[cfg(unix)]
+            Kind::Firefox => "browser.log",
+        })
+    }
+
+    fn browser_exited(&mut self) -> Result<bool, String> {
+        self.browser
+            .as_mut()
+            .expect("browser launched")
+            .exited()
+            .map_err(|e| format!("check test browser: {e}"))
+    }
+
+    fn wait_for_host(&mut self) -> Result<(), String> {
+        let (timeout, poll_interval) = match self.kind {
+            Kind::Chromium => (Duration::from_secs(30), Duration::from_millis(100)),
+            #[cfg(unix)]
+            Kind::Firefox => (Duration::from_secs(60), Duration::from_millis(200)),
+        };
+        self.wait_for_host_with(timeout, poll_interval)
+    }
+
+    fn wait_for_host_with(
+        &mut self,
+        timeout: Duration,
+        poll_interval: Duration,
+    ) -> Result<(), String> {
+        let started = Instant::now();
+        loop {
+            self.interrupt.checkpoint();
+            if endpoint_ready(&self.socket) {
+                eprintln!("host connected after {:?}", started.elapsed());
+                return Ok(());
+            }
+            let reason = if self.browser_exited()? {
+                "browser exited"
+            } else if started.elapsed() >= timeout {
+                "timed out"
+            } else {
+                std::thread::sleep(poll_interval);
+                continue;
+            };
+            #[cfg(unix)]
+            if matches!(self.kind, Kind::Firefox) {
+                self.keep_profile();
+                return Err(format!(
+                    "FAIL the add-on never started the host ({reason}; see {})",
+                    self.log_path().display(),
+                ));
+            }
+            let host_log = host_log(&self.socket);
+            let browser_log = fs::read_to_string(self.log_path()).unwrap_or_default();
+            let mut tail: Vec<_> = browser_log.lines().rev().take(30).collect();
+            tail.reverse();
+            return Err(format!(
+                "the browser never started the host ({reason})\nhost log:\n{host_log}\nbrowser stderr (tail):\n{}",
+                tail.join("\n")
+            ));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn socket_path(work: &Path) -> PathBuf {
+    work.join("hrafn.sock")
+}
+
+#[cfg(windows)]
+fn socket_path(work: &Path) -> PathBuf {
+    PathBuf::from(format!(
+        r"\\.\pipe\{}",
+        work.file_name().unwrap().to_string_lossy()
+    ))
+}
+
+#[cfg(unix)]
+fn host_log(socket: &Path) -> String {
+    fs::read_to_string(socket.with_extension("log")).unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn host_log(socket: &Path) -> String {
+    std::env::var_os("LOCALAPPDATA")
+        .and_then(|app_data| {
+            let log = format!("{}.log", socket.file_name()?.to_string_lossy());
+            fs::read_to_string(
+                PathBuf::from(app_data)
+                    .join("Programs/hrafn/logs")
+                    .join(log),
+            )
+            .ok()
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(unix)]
@@ -230,7 +225,7 @@ fn endpoint_ready(endpoint: &Path) -> bool {
     (unsafe { WaitNamedPipeW(name.as_ptr(), 1) }) != 0
 }
 
-impl Drop for BrowserSession {
+impl Drop for BrowserSession<'_> {
     fn drop(&mut self) {
         if let Err(error) = self.stop() {
             eprintln!("{error}");
@@ -238,16 +233,13 @@ impl Drop for BrowserSession {
     }
 }
 
-pub(super) struct WorkDir {
+struct WorkDir {
     path: PathBuf,
     keep: bool,
 }
 
 impl WorkDir {
-    #[cfg(unix)]
-    pub(super) fn path(&self) -> &Path { &self.path }
-
-    pub(super) fn create(base: &Path) -> io::Result<Self> {
+    fn create(base: &Path) -> io::Result<Self> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         fs::create_dir_all(base)?;
         loop {
@@ -277,6 +269,8 @@ impl Drop for WorkDir {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::net::TcpStream;
+    use std::process::Stdio;
 
     #[test]
     fn timeout_cleans_up_the_browser_and_its_private_registration() {
@@ -286,11 +280,15 @@ mod tests {
         let mut work = PathBuf::new();
         let mut pid = 0;
 
-        let result = BrowserSession::start_with(
+        let mut site = String::new();
+        let interrupt = Interrupt::default();
+        let result = BrowserSession::start(
             &outer.path,
-            Duration::ZERO,
-            &Interrupt::default(),
+            Kind::Chromium,
+            &interrupt,
+            site::serve_chromium,
             |session| {
+                site = session.site().to_owned();
                 work = session.path().into();
                 let registration =
                     work.join("config/BraveSoftware/Brave-Browser/NativeMessagingHosts");
@@ -300,15 +298,83 @@ mod tests {
                     b"test registration",
                 )
                 .unwrap();
-                let child = BrowserProcess::spawn(Command::new("sleep").arg("60")).unwrap();
-                pid = child.id();
-                Ok(child)
+                session.spawn(Command::new("sleep").arg("60")).unwrap();
+                pid = session.browser.as_ref().unwrap().id();
+                session.wait_for_host_with(Duration::ZERO, Duration::ZERO)
             },
         );
         assert!(result.err().unwrap().contains("timed out"));
+        assert_site_stopped(&site);
         assert!(!work.exists());
         assert!(!Path::new("/proc").join(pid.to_string()).exists());
         assert_eq!(fs::read(&preserved).unwrap(), b"keep this registration");
+    }
+
+    #[test]
+    fn browser_exit_before_readiness_stops_the_server_and_reports_diagnostics() {
+        let outer = WorkDir::create(&std::env::temp_dir()).unwrap();
+        let interrupt = Interrupt::default();
+        let mut work = PathBuf::new();
+        let mut site = String::new();
+        let mut pid = 0;
+        let result = BrowserSession::start(
+            &outer.path,
+            Kind::Chromium,
+            &interrupt,
+            site::serve_chromium,
+            |session| {
+                work = session.path().to_owned();
+                site = session.site().to_owned();
+                fs::write(session.log_path(), "browser startup error").unwrap();
+                session.spawn(&mut Command::new("true")).unwrap();
+                pid = session.browser.as_ref().unwrap().id();
+                Ok(())
+            },
+        );
+        let error = result.err().unwrap();
+        assert!(error.contains("browser exited"), "{error}");
+        assert!(error.contains("browser startup error"), "{error}");
+        assert_site_stopped(&site);
+        assert!(!work.exists());
+        assert!(!Path::new("/proc").join(pid.to_string()).exists());
+    }
+
+    #[test]
+    fn shutdown_failure_keeps_the_profile_and_stops_the_server() {
+        let outer = WorkDir::create(&std::env::temp_dir()).unwrap();
+        let interrupt = Interrupt::default();
+        let mut session = BrowserSession::start(
+            &outer.path,
+            Kind::Chromium,
+            &interrupt,
+            site::serve_chromium,
+            |session| {
+                fs::write(&session.socket, b"").unwrap();
+                fs::write(session.log_path(), "keep this log").unwrap();
+                // Keep the process group alive after the leader exits.
+                session
+                    .spawn(Command::new("sh").args(["-c", "sleep 60 &"]))
+                    .unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+        let work = session.path().to_owned();
+        let site = session.site().to_owned();
+        let log = session.log_path();
+
+        // Reap the leader externally so stopping the child reports a wait error.
+        let pid = session.browser.as_ref().unwrap().id() as libc::pid_t;
+        assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }, pid);
+        let error = session.stop().unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("Profile kept at {}", work.display())),
+            "{error}"
+        );
+        drop(session);
+
+        assert_site_stopped(&site);
+        assert_eq!(fs::read_to_string(log).unwrap(), "keep this log");
     }
 
     #[test]
@@ -317,43 +383,52 @@ mod tests {
             return;
         };
         let code = Interrupt::run(|interrupt| {
-            let session =
-                BrowserSession::start_with(&base, Duration::from_secs(5), interrupt, |session| {
+            let session = BrowserSession::start(
+                &base,
+                Kind::Chromium,
+                interrupt,
+                site::serve_chromium,
+                |session| {
                     fs::write(
                         base.join("work-path"),
                         session.path().as_os_str().as_encoded_bytes(),
                     )
                     .unwrap();
-                    let browser = BrowserProcess::spawn(Command::new("sh")
-                        .args([
-                            "-c",
-                            "sleep 60 & printf '%s' \"$!\" > \"$1\"; : > \"$2\"; wait",
-                            "fixture-browser",
-                        ])
-                        .arg(base.join("browser-descendant"))
-                        .arg(session.socket())).unwrap();
-                    fs::write(base.join("browser-pid"), browser.id().to_string()).unwrap();
-                    Ok(browser)
-                })
-                .unwrap();
+                    fs::write(base.join("site"), session.site()).unwrap();
+                    std::os::unix::fs::symlink("/bin/sh", &session.cli).unwrap();
+                    session.spawn(
+                        Command::new("sh")
+                            .args([
+                                "-c",
+                                r#"sleep 60 & printf '%s' "$!" > "$1"; : > "$HRAFN_SOCKET"; wait"#,
+                                "fixture-browser",
+                            ])
+                            .arg(base.join("browser-descendant")),
+                    ).unwrap();
+                    fs::write(
+                        base.join("browser-pid"),
+                        session.browser.as_ref().unwrap().id().to_string(),
+                    )
+                    .unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap();
 
-            let _ = interrupt.output(
-                Command::new("sh")
-                    .args([
-                        "-c",
-                        "printf '%s' \"$$\" > \"$1\"; exec sleep 60",
-                        "fixture-cli",
-                    ])
-                    .arg(base.join("cli-pid")),
-            );
-            drop(session);
+            let cli_pid = base.join("cli-pid");
+            let _ = session.output(&[
+                "-c",
+                r#"test -e "$HRAFN_SOCKET" || exit 1; printf '%s' "$$" > "$1"; exec sleep 60"#,
+                "fixture-cli",
+                cli_pid.to_str().unwrap(),
+            ]);
             0
         });
         std::process::exit(code);
     }
 
     #[test]
-    fn sigint_and_sigterm_stop_the_owned_browser_and_remove_its_profile() {
+    fn sigint_and_sigterm_stop_the_owned_servers_and_processes_and_remove_the_profile() {
         for signal in [libc::SIGINT, libc::SIGTERM] {
             let outer = WorkDir::create(&std::env::temp_dir()).unwrap();
             let outside = outer.path.join("unrelated-file");
@@ -387,6 +462,8 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             };
             let work = fs::read_to_string(outer.path.join("work-path")).unwrap();
+            let site = fs::read_to_string(outer.path.join("site")).unwrap();
+            assert!(TcpStream::connect(site.trim_start_matches("http://")).is_ok());
             let browser: u32 = fs::read_to_string(outer.path.join("browser-pid"))
                 .unwrap()
                 .parse()
@@ -412,6 +489,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             };
             assert_eq!(status.code(), Some(128 + signal));
+            assert_site_stopped(&site);
             assert!(
                 !Path::new(&work).exists(),
                 "interrupted runner left its profile"
@@ -423,6 +501,18 @@ mod tests {
                 "browser subprocess survived the interrupt"
             );
             assert!(!live_process(cli), "CLI survived the interrupt");
+        }
+    }
+
+    fn assert_site_stopped(site: &str) {
+        let address = site.trim_start_matches("http://");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while TcpStream::connect(address).is_ok() {
+            assert!(
+                Instant::now() < deadline,
+                "test server at {site} survived teardown"
+            );
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 

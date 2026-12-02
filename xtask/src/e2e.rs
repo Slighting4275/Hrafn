@@ -11,13 +11,8 @@ mod session;
 pub(crate) mod firefox;
 
 use self::interrupt::Interrupt;
-
 use self::session::BrowserSession;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Arc;
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 const PAGE_ONE: &str = r#"<!doctype html><html lang="en"><head><title>Hrafn test page</title></head><body>
@@ -150,113 +145,14 @@ const FAKE_GOOGLE_SLIDES: &str = r##"<!doctype html><html><head><title>Test Deck
 
 const PAGE_TWO: &str =r#"<!doctype html><html><head><title>Page two</title></head><body><h1>Page two</h1></body></html>"#;
 
-struct TestSite {
-    url: String,
-    server: Arc<tiny_http::Server>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Drop for TestSite {
-    fn drop(&mut self) {
-        self.server.unblock();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-fn serve() -> TestSite {
-    let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("test server"));
-    let url = format!("http://{}", server.server_addr().to_ip().unwrap());
-    let listener = server.clone();
-    let thread = std::thread::spawn(move || {
-        let mut reload_count = 0;
-        for req in listener.incoming_requests() {
-            let html = |b: &str| {
-                tiny_http::Response::from_string(b)
-                    .with_header("Content-Type: text/html; charset=utf-8".parse::<tiny_http::Header>().unwrap())
-            };
-            let echo = req
-                .headers()
-                .iter()
-                .find(|h| h.field.equiv("X-Hrafn-Test"))
-                .map(|h| h.value.as_str().to_string())
-                .unwrap_or_default();
-            let full = req.url().to_string();
-            let (path, query) = full.split_once('?').unwrap_or((full.as_str(), ""));
-            let text = |b: &str, t: &str| {
-                tiny_http::Response::from_string(b).with_header(format!("Content-Type: {t}").parse::<tiny_http::Header>().unwrap())
-            };
-            if matches!(path, "/held-events" | "/held-response") {
-                let (mime, first, last) = if path == "/held-events" {
-                    ("text/event-stream", "data: ready\n\n", "data: done\n\n")
-                } else {
-                    ("text/plain", "ready", "done")
-                };
-                std::thread::spawn(move || {
-                    let mut writer = req.into_writer();
-                    let length = first.len() + last.len();
-                    if write!(writer, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {length}\r\n\r\n{first}")
-                        .and_then(|_| writer.flush()).is_ok()
-                    {
-                        std::thread::sleep(Duration::from_secs(5));
-                        let _ = writer.write_all(last.as_bytes());
-                    }
-                });
-                continue;
-            }
-            let resp = match path {
-                "/" => html(PAGE_ONE),
-                "/extension-frame" => html(PAGE_ONE),
-                "/two" => html(PAGE_TWO),
-                "/reload-fixture" => {
-                    reload_count += 1;
-                    let content = PAGE_TWO.replace("<title>Page two</title>", &format!("<title>Load {reload_count}</title>"));
-                    html(&content).with_header("Cache-Control: no-store".parse::<tiny_http::Header>().unwrap())
-                }
-                "/redirect-start" => html(r#"<!doctype html><a id="redirect" href="/redirect">Go to page two</a>"#),
-                "/redirect" => html("").with_status_code(302).with_header("Location: /redirect-last".parse::<tiny_http::Header>().unwrap()),
-                "/redirect-last" => html("").with_status_code(307).with_header("Location: /two".parse::<tiny_http::Header>().unwrap()),
-                p if p == "/chatgpt" || p.starts_with("/c/") => html(FAKE_CHATGPT),
-                "/li/job" => html(FAKE_LINKEDIN_JOB),
-                "/li/job2026" => html(FAKE_LINKEDIN_JOB_2026),
-                "/li/event" => html(FAKE_LINKEDIN_EVENT),
-                "/li/post" => html(FAKE_LINKEDIN_POST),
-                "/document/d/TESTDOC/edit" => html(FAKE_GOOGLE_DOC),
-                "/spreadsheets/d/TESTSHEET/edit" => html(FAKE_GOOGLE_SHEET),
-                "/presentation/d/TESTDECK/edit" => html(FAKE_GOOGLE_SLIDES),
-                "/document/d/TESTDOC/export" if query == "format=txt" => text("\u{feff}Hello from the test doc\nSecond line\n", "text/plain"),
-                "/document/d/TESTDOC/export" if query == "format=pdf" => text("%PDF-1.4 test file", "application/pdf"),
-                "/spreadsheets/d/TESTSHEET/export" if query == "format=csv&gid=5" => text("a,b\n1,2\n", "text/csv"),
-                "/presentation/d/TESTDECK/export/txt" => text("Opening slide\nSecond slide\n", "text/plain"),
-                "/api/echo" => tiny_http::Response::from_string(format!(r#"{{"header":"{echo}"}}"#))
-                    .with_header("Content-Type: application/json".parse::<tiny_http::Header>().unwrap()),
-                "/events" => tiny_http::Response::from_string("event: tick\ndata: one\n\ndata: two\n\n")
-                    .with_header("Content-Type: text/event-stream".parse::<tiny_http::Header>().unwrap())
-                    .with_header("Cache-Control: no-cache".parse::<tiny_http::Header>().unwrap()),
-                "/api/data" => tiny_http::Response::from_string(r#"{"n":42}"#)
-                    .with_header("Content-Type: application/json".parse::<tiny_http::Header>().unwrap())
-                    .with_header("Set-Cookie: hrafn_test=yes; Path=/".parse::<tiny_http::Header>().unwrap()),
-                _ => html("not found").with_status_code(404),
-            };
-            let _ = req.respond(resp);
-        }
-    });
-    TestSite { url, server, thread: Some(thread) }
-}
-
 struct Ctx<'a> {
-    cli: PathBuf,
-    sock: PathBuf,
+    session: BrowserSession<'a>,
     failures: Vec<String>,
-    interrupt: &'a Interrupt,
 }
 
 impl Ctx<'_> {
     fn h(&self, args: &[&str]) -> (bool, String, String) {
-        let out = self.interrupt.output(
-            Command::new(&self.cli).args(args).env("HRAFN_SOCKET", &self.sock),
-        ).expect("run hrafn");
+        let out = self.session.output(args).expect("run hrafn");
         (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
     }
 
@@ -329,7 +225,7 @@ fn extension_frame_fixture(dir: &Path) {
 
 fn run_with_fixture(
     unsandboxed: bool,
-    run: impl FnOnce(&mut Ctx<'_>, &str, &mut BrowserSession) -> i32,
+    run: impl FnOnce(&mut Ctx<'_>) -> i32,
 ) -> i32 {
     let source = match crate::source_digest() {
         Ok(source) => source,
@@ -349,8 +245,7 @@ fn run_with_fixture(
     };
     eprintln!("browser: {brave} (headless throwaway profile)");
     Interrupt::run(|interrupt| {
-        let site = serve();
-        let mut session = match BrowserSession::start(&base, &brave, program.as_deref(), Duration::from_secs(30), interrupt) {
+        let session = match BrowserSession::start_chromium(&base, &brave, program.as_deref(), interrupt) {
             Ok(session) => session,
             Err(error) => {
                 eprintln!("{error}");
@@ -368,9 +263,9 @@ fn run_with_fixture(
                 return 2;
             }
         }
-        let mut c = Ctx { cli: session.cli(), sock: session.socket(), failures: Vec::new(), interrupt };
-        let result = run(&mut c, &site.url, &mut session);
-        if let Err(error) = session.stop() {
+        let mut c = Ctx { session, failures: Vec::new() };
+        let result = run(&mut c);
+        if let Err(error) = c.session.stop() {
             eprintln!("{error}");
             return 1;
         }
@@ -415,14 +310,16 @@ pub fn benchmark(args: impl Iterator<Item = String>) -> i32 {
     bench::run(args)
 }
 
-fn run_suite(c: &mut Ctx<'_>, site: &str, session: &mut BrowserSession) -> i32 {
+fn run_suite(c: &mut Ctx<'_>) -> i32 {
+    let site = c.session.site().to_owned();
+    let work = c.session.path().to_owned();
     c.check("status", &["status"], |o| o.contains("\"extension\"") && o.contains("Chrome/"));
-    page_commands(c, site, session.path());
-    plan_replay(c, site, session.path());
-    extension_frame_commands(c, site, session.path());
-    site_adapters(c, site, session.path());
+    page_commands(c, &site, &work);
+    plan_replay(c, &site, &work);
+    extension_frame_commands(c, &site, &work);
+    site_adapters(c, &site, &work);
 
-    if let Err(error) = session.stop() {
+    if let Err(error) = c.session.stop() {
         eprintln!("{error}");
         return 1;
     }

@@ -8,31 +8,15 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
+use super::{interrupt::Interrupt, session::{BrowserSession, WorkDir}};
 use std::time::{Duration, Instant};
 
 const PAGE: &str = r#"<!doctype html><title>Raven test</title>
 <h1>Hrafn fixture</h1>
 <input id="q" placeholder="query"><button id="go" onclick="document.getElementById('out').textContent='clicked:'+document.getElementById('q').value">Go</button>
 <p id="out">waiting</p>"#;
-
-/// Kills the browser's whole process group when the test ends, however it ends.
-struct Browser(Child);
-
-impl Drop for Browser {
-    fn drop(&mut self) {
-        let pgid = self.0.id() as i32;
-        unsafe { libc::kill(-pgid, libc::SIGTERM) };
-        let end = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < end && matches!(self.0.try_wait(), Ok(None)) {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        unsafe { libc::kill(-pgid, libc::SIGKILL) };
-        let _ = self.0.wait();
-    }
-}
 
 fn find_browser() -> Option<String> {
     if let Ok(b) = std::env::var("FIREFOX_BIN") {
@@ -50,11 +34,13 @@ fn free_port() -> u16 {
 }
 
 /// One message of Firefox's remote debugging protocol: `<length>:<json>`.
-fn rdp_read(stream: &mut impl Read) -> std::io::Result<serde_json::Value> {
+fn rdp_read(stream: &mut TcpStream, interrupt: &Interrupt) -> std::io::Result<serde_json::Value> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut reader = InterruptReader { stream, interrupt, deadline };
     let mut len = String::new();
     let mut byte = [0u8];
     loop {
-        stream.read_exact(&mut byte)?;
+        reader.read_exact(&mut byte)?;
         if byte[0] == b':' {
             break;
         }
@@ -62,8 +48,27 @@ fn rdp_read(stream: &mut impl Read) -> std::io::Result<serde_json::Value> {
     }
     let len: usize = len.trim().parse().map_err(|_| std::io::Error::other(format!("bad frame length {len:?}")))?;
     let mut body = vec![0u8; len];
-    stream.read_exact(&mut body)?;
+    reader.read_exact(&mut body)?;
     serde_json::from_slice(&body).map_err(std::io::Error::other)
+}
+
+struct InterruptReader<'a> {
+    stream: &'a mut TcpStream,
+    interrupt: &'a Interrupt,
+    deadline: Instant,
+}
+
+impl Read for InterruptReader<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            self.interrupt.checkpoint();
+            match self.stream.read(bytes) {
+                Err(error) if matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
+                    && Instant::now() < self.deadline => {}
+                result => return result,
+            }
+        }
+    }
 }
 
 fn rdp_send(stream: &mut impl Write, message: &serde_json::Value) -> std::io::Result<()> {
@@ -72,11 +77,11 @@ fn rdp_send(stream: &mut impl Write, message: &serde_json::Value) -> std::io::Re
 }
 
 /// Ask `from` and wait for its answer (skipping unrelated notifications).
-fn rdp_request(stream: &mut TcpStream, message: serde_json::Value) -> Result<serde_json::Value, String> {
+fn rdp_request(stream: &mut TcpStream, message: serde_json::Value, interrupt: &Interrupt) -> Result<serde_json::Value, String> {
     let to = message["to"].clone();
     rdp_send(stream, &message).map_err(|e| e.to_string())?;
     loop {
-        let reply = rdp_read(stream).map_err(|e| e.to_string())?;
+        let reply = rdp_read(stream, interrupt).map_err(|e| e.to_string())?;
         if reply["from"] == to {
             if let Some(error) = reply.get("error") {
                 return Err(format!("{error}: {}", reply["message"]));
@@ -87,28 +92,30 @@ fn rdp_request(stream: &mut TcpStream, message: serde_json::Value) -> Result<ser
 }
 
 /// A connection to the browser's debugger server, past its greeting.
-fn rdp_connect(port: u16) -> Result<TcpStream, String> {
+fn rdp_connect(port: u16, interrupt: &Interrupt) -> Result<TcpStream, String> {
     let start = Instant::now();
     let mut stream = loop {
+        interrupt.checkpoint();
         match TcpStream::connect(("127.0.0.1", port)) {
             Ok(s) => break s,
             Err(_) if start.elapsed() < Duration::from_secs(60) => std::thread::sleep(Duration::from_millis(250)),
             Err(e) => return Err(format!("debugger server: {e}")),
         }
     };
-    stream.set_read_timeout(Some(Duration::from_secs(30))).map_err(|e| e.to_string())?;
-    rdp_read(&mut stream).map_err(|e| format!("greeting: {e}"))?;
+    stream.set_read_timeout(Some(Duration::from_millis(100))).map_err(|e| e.to_string())?;
+    rdp_read(&mut stream, interrupt).map_err(|e| format!("greeting: {e}"))?;
     Ok(stream)
 }
 
 /// about:debugging's "Load Temporary Add-on", over the debugger server.
-fn install_temporary_addon(port: u16, dir: &Path) -> Result<(), String> {
-    let mut stream = rdp_connect(port)?;
-    let root = rdp_request(&mut stream, serde_json::json!({"to": "root", "type": "getRoot"}))?;
+fn install_temporary_addon(port: u16, dir: &Path, interrupt: &Interrupt) -> Result<(), String> {
+    let mut stream = rdp_connect(port, interrupt)?;
+    let root = rdp_request(&mut stream, serde_json::json!({"to": "root", "type": "getRoot"}), interrupt)?;
     let addons = root["addonsActor"].as_str().ok_or("the browser offers no add-on installer")?.to_owned();
     let reply = rdp_request(
         &mut stream,
         serde_json::json!({"to": addons, "type": "installTemporaryAddon", "addonPath": dir}),
+        interrupt,
     )?;
     match reply["addon"]["id"].as_str() {
         Some(id) if id == hrafn_proto::browsers::FIREFOX_EXTENSION_ID => Ok(()),
@@ -118,13 +125,17 @@ fn install_temporary_addon(port: u16, dir: &Path) -> Result<(), String> {
 
 pub fn run() -> i32 {
     crate::build();
+    Interrupt::run(run_fixture)
+}
+
+fn run_fixture(interrupt: &Interrupt) -> i32 {
     let Some(program) = find_browser() else {
         eprintln!("no browser for the Firefox test: install LibreWolf or Firefox, or set FIREFOX_BIN");
         return 1;
     };
     let root = crate::root();
-    let work = root.join("target/e2e-firefox");
-    let _ = std::fs::remove_dir_all(&work);
+    let temp = WorkDir::create(&root.join("target/e2e-firefox")).expect("create Firefox test directory");
+    let work = temp.path().to_path_buf();
     let (home, profile) = (work.join("home"), work.join("profile"));
     let socket = work.join("hrafn.sock");
     let host = crate::host_binary();
@@ -177,8 +188,8 @@ pub fn run() -> i32 {
 
     eprintln!("browser: {program} (headless, throwaway profile in {})", work.display());
     let log = std::fs::File::create(work.join("browser.log")).unwrap();
-    let child = Command::new(&program)
-        .args(["--headless", "--no-remote", "--start-debugger-server", &debug_port.to_string(), "--profile"])
+    let mut command = Command::new(&program);
+    command.args(["--headless", "--no-remote", "--start-debugger-server", &debug_port.to_string(), "--profile"])
         .arg(&profile)
         .arg("about:blank")
         .env("HOME", &home)
@@ -190,11 +201,9 @@ pub fn run() -> i32 {
         .env("HRAFN_SOCKET", &socket)
         .stdin(Stdio::null())
         .stdout(log.try_clone().unwrap())
-        .stderr(log)
-        .process_group(0)
-        .spawn();
-    let browser = match child {
-        Ok(c) => Browser(c),
+        .stderr(log);
+    let mut browser = match BrowserSession::spawn_in(temp, &mut command) {
+        Ok(browser) => browser,
         Err(e) => {
             eprintln!("could not start {program}: {e}");
             return 1;
@@ -202,13 +211,16 @@ pub fn run() -> i32 {
     };
     // Load the add-on exactly as people do on about:debugging ("Load Temporary
     // Add-on"): Firefox grants a temporary add-on everything it asks for.
-    if let Err(e) = install_temporary_addon(debug_port, &crate::dist_firefox()) {
+    if let Err(e) = install_temporary_addon(debug_port, &crate::dist_firefox(), interrupt) {
+        browser.keep_profile();
         eprintln!("FAIL could not load the add-on: {e} (see {})", work.join("browser.log").display());
         return 1;
     }
     let start = Instant::now();
     while !socket.exists() {
+        interrupt.checkpoint();
         if start.elapsed() > Duration::from_secs(60) {
+            browser.keep_profile();
             eprintln!("FAIL the add-on never started the host (see {})", work.join("browser.log").display());
             return 1;
         }
@@ -217,7 +229,7 @@ pub fn run() -> i32 {
 
     let failures = std::cell::RefCell::new(Vec::<String>::new());
     let check = |name: &str, args: &[&str], ok: &dyn Fn(&str) -> bool| {
-        let out = Command::new(crate::cli_binary()).args(args).env("HRAFN_SOCKET", &socket).output().unwrap();
+        let out = interrupt.output(Command::new(crate::cli_binary()).args(args).env("HRAFN_SOCKET", &socket)).unwrap();
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         if ok(&text) {
             eprintln!("PASS {name}");
@@ -248,13 +260,16 @@ pub fn run() -> i32 {
     check("tab close", &["tab", "close"], &|o| o.contains("closed tab"));
 
     // Stop the browser before touching its profile.
-    drop(browser);
+    if let Err(error) = browser.stop() {
+        eprintln!("{error}");
+        return 1;
+    }
     let failures = failures.into_inner();
     if failures.is_empty() {
         eprintln!("\nall Firefox checks passed");
-        let _ = std::fs::remove_dir_all(&work);
         0
     } else {
+        browser.keep_profile();
         eprintln!("\n{} failed: {} (files kept in {})", failures.len(), failures.join(", "), work.display());
         1
     }

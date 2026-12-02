@@ -458,30 +458,27 @@ const NOT_CONNECTED: &str = "No browser is connected to Hrafn.\n\
   Check that the Hrafn extension is loaded and enabled in your browser's extensions page\n\
   (click its reload arrow), then try again. `hrafn doctor` shows details.";
 
-/// First endpoint with a live host behind it.
-fn connect() -> Option<transport::Stream> {
-    paths::client_sockets().iter().find_map(|s| transport::connect(s).ok())
-}
-
 pub(crate) fn call(cmd: &str, args: Value, tab: Option<i64>) -> Result<Response, String> {
-    let stream = connect().ok_or_else(|| NOT_CONNECTED.to_string())?;
-    exchange(stream, cmd, args, tab)
+    let client = transport::connect_first(&paths::client_sockets(), Duration::from_secs(2))
+        .map_err(|_| NOT_CONNECTED.to_string())?;
+    exchange(client, cmd, args, tab, Duration::from_secs(160))
 }
 
-/// Like `call`, but only through one endpoint (one browser's socket or pipe).
-pub(crate) fn call_at(endpoint: &std::path::Path, cmd: &str, args: Value) -> Result<Response, String> {
-    let stream = transport::connect(endpoint).map_err(|_| NOT_CONNECTED.to_string())?;
-    exchange(stream, cmd, args, None)
+/// Setup probes briefly and skips any busy pipe until its next poll.
+pub(crate) fn probe_status(endpoints: &[std::path::PathBuf], timeout: Duration) -> Result<Response, String> {
+    let client = transport::connect_first(endpoints, Duration::ZERO)
+        .map_err(|_| NOT_CONNECTED.to_string())?;
+    exchange(client, "status", json!({}), None, timeout)
 }
 
-fn exchange(stream: transport::Stream, cmd: &str, args: Value, tab: Option<i64>) -> Result<Response, String> {
-    transport::set_read_timeout(&stream, Duration::from_secs(160));
+fn exchange(mut client: transport::Client, cmd: &str, args: Value, tab: Option<i64>, timeout: Duration) -> Result<Response, String> {
+    transport::set_timeout(&mut client, timeout).map_err(|e| format!("could not set command timeout: {e}"))?;
     let req = Request { id: 1, cmd: cmd.into(), args, tab };
     let mut line = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
     line.push(b'\n');
-    (&stream).write_all(&line).map_err(|e| format!("could not send: {e}"))?;
+    client.write_all(&line).map_err(|e| format!("could not send: {e}"))?;
     let mut reply = String::new();
-    BufReader::new(&stream).read_line(&mut reply).map_err(|e| format!("no reply: {e}"))?;
+    BufReader::new(client).read_line(&mut reply).map_err(|e| format!("no reply: {e}"))?;
     if reply.is_empty() {
         return Err(NOT_CONNECTED.into());
     }

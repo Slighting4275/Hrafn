@@ -435,16 +435,22 @@ async fn mouse_btn(tab: i64, kind: &str, x: f64, y: f64, button: &str, count: u3
 }
 
 fn mouse_event(kind: &str, x: f64, y: f64, button: &str, count: u32) -> Value {
-    let mut p = json!({"type": kind, "x": x, "y": y});
-    if kind != "mouseMoved" {
-        p["button"] = json!(button);
-        p["clickCount"] = json!(count);
-    } else if button != "none" && count > 0 {
-        // A move while a button is held (dragging).
-        p["button"] = json!(button);
-        p["buttons"] = json!(1);
+    json!({"type": kind, "x": x, "y": y, "button": button, "clickCount": count})
+}
+
+#[derive(Clone, Copy)]
+enum PointerMove {
+    Unpressed,
+    Dragging,
+}
+
+async fn move_pointer(tab: i64, x: f64, y: f64, movement: PointerMove) -> Result<(), String> {
+    let mut event = json!({"type": "mouseMoved", "x": x, "y": y});
+    if matches!(movement, PointerMove::Dragging) {
+        event["buttons"] = json!(1);
+        event["button"] = json!("left");
     }
-    p
+    cdp(tab, "Input.dispatchMouseEvent", event).await.map(|_| ())
 }
 
 async fn resolve_point(tab: i64, point: &TargetPoint<'_>) -> Result<(f64, f64, String), String> {
@@ -659,7 +665,7 @@ impl PageAdapter for ChromePage {
 
     async fn move_pointer_to(&self, point: &TargetPoint<'_>) -> Result<(f64, f64, String), String> {
         let (x, y, target) = resolve_point(self.0, point).await?;
-        mouse_btn(self.0, "mouseMoved", x, y, "left", 1).await?;
+        move_pointer(self.0, x, y, PointerMove::Unpressed).await?;
         Ok((x, y, target))
     }
 
@@ -760,11 +766,11 @@ async fn debugger_page_command(r: &Request, tab: i64) -> Result<Value, String> {
             let (x2, y2, to) = resolve_point(tab, &TargetPoint::decode(&r.args, "to", "to_at")).await?;
             let steps = arg(r, "steps").as_u64().unwrap_or(12).clamp(1, 200);
             // Reach the start point before pressing: no button is held yet.
-            mouse_btn(tab, "mouseMoved", x1, y1, "none", 0).await?;
+            move_pointer(tab, x1, y1, PointerMove::Unpressed).await?;
             mouse_btn(tab, "mousePressed", x1, y1, "left", 1).await?;
             for i in 1..=steps {
                 let f = i as f64 / steps as f64;
-                mouse_btn(tab, "mouseMoved", x1 + (x2 - x1) * f, y1 + (y2 - y1) * f, "left", 1).await?;
+                move_pointer(tab, x1 + (x2 - x1) * f, y1 + (y2 - y1) * f, PointerMove::Dragging).await?;
             }
             mouse_btn(tab, "mouseReleased", x2, y2, "left", 1).await?;
             Ok(json!(format!("dragged {from} to {to}")))

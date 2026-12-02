@@ -76,15 +76,14 @@ fn host_survives_garbage_and_routes_replies() {
             let sock = sock.clone();
             std::thread::spawn(move || {
                 let mut rng = Rng::new(100 + c);
-                let stream = transport::connect(&sock).unwrap();
-                transport::set_read_timeout(&stream, Duration::from_secs(20));
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut w = stream;
+                let mut client = transport::connect(&sock).unwrap();
+                transport::set_timeout(&mut client, Duration::from_secs(20)).unwrap();
+                let mut reader = BufReader::new(client);
                 for i in 0..10u64 {
                     // Garbage first.
                     let mut junk = rng.text(30).replace('\n', " ");
                     junk.push('\n');
-                    w.write_all(junk.as_bytes()).unwrap();
+                    reader.get_mut().write_all(junk.as_bytes()).unwrap();
                     let mut line = String::new();
                     reader.read_line(&mut line).unwrap();
                     let resp: Response = serde_json::from_str(&line).unwrap();
@@ -93,7 +92,7 @@ fn host_survives_garbage_and_routes_replies() {
                     let req = Request { id: 1000 * c + i, cmd: format!("cmd-{c}-{i}"), args: serde_json::Value::Null, tab: None };
                     let mut bytes = serde_json::to_vec(&req).unwrap();
                     bytes.push(b'\n');
-                    w.write_all(&bytes).unwrap();
+                    reader.get_mut().write_all(&bytes).unwrap();
                     line.clear();
                     reader.read_line(&mut line).unwrap();
                     let resp: Response = serde_json::from_str(&line).unwrap();

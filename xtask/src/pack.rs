@@ -2,6 +2,7 @@
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 
 /// Write `files` (archive name, contents) as a zip without compression. Plenty
@@ -116,6 +117,7 @@ pub fn xpi_path(firefox_dist: &Path) -> PathBuf {
 }
 
 /// Shell wrappers that make zig a Windows C compiler, linker and dlltool for cargo.
+#[cfg(unix)]
 fn zig_wrappers(dir: &Path) -> PathBuf {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -138,9 +140,11 @@ fn zig_wrappers(dir: &Path) -> PathBuf {
     cc
 }
 
+#[cfg(unix)]
 pub const WINDOWS_TARGET: &str = "x86_64-pc-windows-gnu";
 
 /// Point a cargo command at zig for the Windows target.
+#[cfg(unix)]
 pub fn windows_cross_env(cmd: &mut Command, root: &Path) {
     let dir = root.join("target/zig-windows");
     let cc = zig_wrappers(&dir);
@@ -155,6 +159,7 @@ pub fn windows_cross_env(cmd: &mut Command, root: &Path) {
 }
 
 /// What Windows users read first.
+#[cfg(unix)]
 const WINDOWS_README: &str = "Hrafn for Windows
 =================
 
@@ -172,10 +177,12 @@ For another browser later, open a new terminal and run:  hrafn setup edge
 (or brave, chrome, chromium, vivaldi, opera, firefox, librewolf).
 
 To check the install at any time:  hrafn doctor
+To install without opening a browser:  hrafn setup --install-only
 ";
 
 /// The Windows release: a folder with both programs, both extension builds and a
 /// double-click installer, zipped beside it.
+#[cfg(unix)]
 pub fn windows_release(root: &Path, chromium_dist: &Path, firefox_dist: &Path) -> PathBuf {
     let release = root.join(format!("target/{WINDOWS_TARGET}/release"));
     let out = root.join("target/hrafn-windows");
@@ -199,6 +206,7 @@ pub fn windows_release(root: &Path, chromium_dist: &Path, firefox_dist: &Path) -
     zip
 }
 
+#[cfg(unix)]
 fn copy_tree(src: &Path, dst: &Path) {
     std::fs::create_dir_all(dst).unwrap();
     for entry in std::fs::read_dir(src).unwrap() {

@@ -15,13 +15,23 @@ use std::time::{Duration, Instant};
 const USAGE: &str = "usage: hrafn setup [BROWSER] [--no-open] [--no-wait]
   BROWSER    brave, chrome, chromium, edge, vivaldi, opera, firefox or librewolf
              (default: the first one installed)
-  --no-open  only print the steps; don't open the browser or the folder
-  --no-wait  don't wait for the browser to connect";
+  --no-open  don't open the browser or the folder
+  --no-wait  don't wait for the browser to connect
+             (combine both flags to print the steps only)";
+#[cfg(windows)]
+const INSTALL_ONLY: &str = "  --install-only  install and register Hrafn without opening a browser";
 
 /// How long to wait for the user to load the extension.
 const WAIT: Duration = Duration::from_secs(600);
 
 pub fn run(args: &[String]) -> i32 {
+    #[cfg(windows)]
+    if args == ["--install-only"] {
+        return match windows_install() {
+            Ok(()) => 0,
+            Err(error) => fail(format!("setup failed: {error}")),
+        };
+    }
     let mut open = true;
     let mut wait = true;
     let mut choice = None;
@@ -31,6 +41,8 @@ pub fn run(args: &[String]) -> i32 {
             "--no-wait" => wait = false,
             "-h" | "--help" => {
                 println!("{USAGE}");
+                #[cfg(windows)]
+                println!("{INSTALL_ONLY}");
                 return 0;
             }
             name if !name.starts_with('-') && choice.is_none() => match hrafn_proto::browsers::by_name(name) {
@@ -41,18 +53,19 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
 
+    let print_only = !open && !wait;
     #[cfg(windows)]
-    if let Err(e) = windows_install() {
+    if !print_only && let Err(e) = windows_install() {
         return fail(format!("setup failed: {e}"));
     }
     #[cfg(not(windows))]
-    if !BROWSERS.iter().any(|b| home().join(b.linux_hosts).join(format!("{HOST_NAME}.json")).is_file()) {
+    if !print_only && !BROWSERS.iter().any(|b| home().join(b.linux_hosts).join(format!("{HOST_NAME}.json")).is_file()) {
         return fail("Hrafn isn't registered with any browser yet. In the Hrafn source folder run:\n\n    cargo xtask install\n\n(it builds Hrafn, registers it and then runs this setup).".into());
     }
 
     // Without a named browser, any connected browser means there's nothing to do.
-    if choice.is_none()
-        && let Ok(r) = crate::cli::call("status", serde_json::json!({}), None)
+    if !print_only && choice.is_none()
+        && let Ok(r) = crate::cli::probe_status(&paths::client_sockets(), Duration::from_secs(1))
         && r.ok
     {
         println!("Hrafn is already connected: {}", r.result["browser"].as_str().unwrap_or("browser"));
@@ -69,7 +82,7 @@ pub fn run(args: &[String]) -> i32 {
         },
     };
     let others: Vec<&str> = installed.iter().map(|(b, _)| b.name).filter(|n| *n != browser.name).collect();
-    if let Some(ua) = connected(browser) {
+    if !print_only && let Some(ua) = connected(browser, Duration::from_secs(1)) {
         println!("Hrafn is already connected to {}: {ua}", browser.name);
         return 0;
     }
@@ -97,10 +110,18 @@ pub fn run(args: &[String]) -> i32 {
     }
 
     println!("\nWaiting for {} to connect (Ctrl+C to stop)...", browser.name);
-    let start = Instant::now();
-    while start.elapsed() < WAIT {
-        std::thread::sleep(Duration::from_secs(2));
-        if let Some(ua) = connected(browser) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(2).min(remaining));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if let Some(ua) = connected(browser, Duration::from_secs(1).min(remaining)) {
             println!("\nConnected: {ua}. Hrafn is ready; try `hrafn tabs`.");
             return 0;
         }
@@ -109,8 +130,8 @@ pub fn run(args: &[String]) -> i32 {
 }
 
 /// The browser's user agent, if this browser's own host is connected.
-fn connected(browser: &Browser) -> Option<String> {
-    let r = crate::cli::call_at(&paths::endpoint(browser), "status", serde_json::json!({})).ok()?;
+fn connected(browser: &Browser, timeout: Duration) -> Option<String> {
+    let r = crate::cli::probe_status(&[paths::endpoint(browser)], timeout).ok()?;
     r.ok.then(|| r.result["browser"].as_str().unwrap_or(browser.name).to_owned())
 }
 
@@ -118,19 +139,19 @@ fn connected(browser: &Browser) -> Option<String> {
 fn steps(browser: &Browser, chromium_dir: &Path, firefox_dir: &Path, xpi: &Path) -> Vec<String> {
     match (browser.family, browser.name) {
         (Family::Chromium, _) => vec![
-            format!("Open {} (Hrafn opens it for you).", browser.extensions_page),
+            format!("Open {}.", browser.extensions_page),
             "Switch on \"Developer mode\" (a switch at the top right, or bottom left in Edge).".into(),
             "Click \"Load unpacked\".".into(),
-            format!("Pick this folder (Hrafn opens it for you): {}", chromium_dir.display()),
+            format!("Pick the {} folder.", chromium_dir.display()),
         ],
         (Family::Firefox, "LibreWolf") => vec![
-            "Open about:config (Hrafn opens it for you) and accept the warning.".into(),
+            "Open about:config and accept the warning.".into(),
             "Search for xpinstall.signatures.required and set it to false (double-click it). Hrafn isn't signed by Mozilla; LibreWolf allows that once this is off.".into(),
             "Open about:addons, click the gear icon, then \"Install Add-on From File...\".".into(),
             format!("Pick this file, then click \"Add\": {}", xpi.display()),
         ],
         (Family::Firefox, _) => vec![
-            format!("Open {} (Hrafn opens it for you).", browser.extensions_page),
+            format!("Open {}.", browser.extensions_page),
             "Click \"Load Temporary Add-on...\".".into(),
             format!("Pick the file manifest.json in this folder: {}", firefox_dir.display()),
             "Firefox forgets temporary add-ons when it closes: run `hrafn setup firefox` again after a restart. (Firefox only keeps add-ons signed by Mozilla; LibreWolf, Firefox ESR, Developer Edition and Nightly can keep this one.)".into(),
@@ -258,13 +279,10 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<(), String> {
 /// SHA-256(key), as hex digits written a-p.
 #[cfg(windows)]
 fn chromium_extension_id(manifest: &Path) -> Result<String, String> {
-    use base64::Engine;
-    use sha2::{Digest, Sha256};
     let text = std::fs::read_to_string(manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
     let m: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let key = m["key"].as_str().ok_or("the extension manifest has no key")?;
-    let der = base64::engine::general_purpose::STANDARD.decode(key).map_err(|e| e.to_string())?;
-    Ok(Sha256::digest(der)[..16].iter().flat_map(|b| [b >> 4, b & 15]).map(|n| (b'a' + n) as char).collect())
+    hrafn_proto::browsers::chromium_extension_id(key).map_err(|e| e.to_string())
 }
 
 #[cfg(windows)]

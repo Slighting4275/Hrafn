@@ -111,6 +111,10 @@ every browser under `HKEY_CURRENT_USER`, adds it to PATH, and then walks through
 loading the extension as above. Windows has no browser sandbox like firejail, so
 there is no root step.
 
+Run `hrafn.exe setup --install-only` to install and register the host without
+opening a browser. The combination `--no-open --no-wait` prints the steps
+without installing, querying a browser, or waiting.
+
 ### Firefox and LibreWolf
 
 Firefox gives extensions no debugger API, so Hrafn works through page scripts
@@ -239,14 +243,32 @@ cargo test -p hrafn --target x86_64-pc-windows-gnu --config "target.x86_64-pc-wi
 (set `FIREFOX_BIN`) the way people do, as a temporary add-on, with its own HOME
 and config folders, and drives a local test page through the real host and CLI.
 
-Browser tests and benchmarks build Hrafn and run headlessly in a throwaway Brave
-profile against a local test site. Both print the source SHA-256 for the build
-under test. They stop their browser and clean up the profile on Ctrl-C and
-SIGTERM.
+Browser tests and benchmarks run headlessly in a throwaway Brave profile
+against a local test site. They print the fixture source SHA-256 and clean up
+the browser and profile on Ctrl-C and, on Linux, SIGTERM. A shutdown failure
+leaves the profile in place and reports its path.
 
 Use `e2e --unsandboxed` for the direct Brave binary, or `e2e` to test through
 the Firejail wrapper with the current system host installed. The benchmark uses
 the direct binary. Set `BRAVE_BIN` to select another Brave executable.
+
+Run the same benchmark on Windows from a source checkout in a test account or
+VM. Extract the Windows package built from that checkout, install it in that
+account, and point the runner at the package and the Brave executable. For
+example, in PowerShell run the following.
+
+```powershell
+$env:HRAFN_TEST_PACKAGE = 'C:\test\hrafn'
+$env:BRAVE_BIN = 'C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe'
+& (Join-Path $env:HRAFN_TEST_PACKAGE 'hrafn.exe') setup --install-only
+cargo xtask bench --samples 20
+cargo xtask e2e
+```
+
+The Windows runner checks that the installed binaries match the package. It
+uses the existing registry registration, a unique named pipe, and a separate
+browser profile. The Linux runner builds Hrafn before launching the fixture.
+Use the same browser version and sample count to compare timings.
 
 The benchmark checks each action's effect and prints the median and range for
 each CLI round trip. `--samples` sets the number of samples per action and

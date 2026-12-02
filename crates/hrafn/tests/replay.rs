@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use hrafn::transport::Listener;
 use std::io::{BufRead, BufReader, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -23,19 +24,27 @@ fn run_plan(
     flags: &[&str],
     replies: impl IntoIterator<Item = Result<Value, &'static str>>,
 ) -> (Output, Vec<Request>) {
-    let scratch = std::env::temp_dir().join(format!(
+    let mut args = vec!["--tab", "5", "run", "-"];
+    args.extend_from_slice(flags);
+    run_cli(&args, plan, replies)
+}
+
+fn run_cli(
+    args: &[&str],
+    input: &str,
+    replies: impl IntoIterator<Item = Result<Value, &'static str>>,
+) -> (Output, Vec<Request>) {
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    let name = format!(
         "hrafn-replay-{}-{}",
         std::process::id(),
-        std::thread::current().name().unwrap()
-    ));
+        RUNS.fetch_add(1, Ordering::Relaxed)
+    );
+    let scratch = std::env::temp_dir().join(&name);
     std::fs::create_dir(&scratch).unwrap();
     let scratch = Scratch(scratch);
     let socket = if cfg!(windows) {
-        PathBuf::from(format!(
-            r"\\.\pipe\hrafn-replay-{}-{}",
-            std::process::id(),
-            std::thread::current().name().unwrap()
-        ))
+        PathBuf::from(format!(r"\\.\pipe\{name}"))
     } else {
         scratch.0.join("test.sock")
     };
@@ -69,8 +78,8 @@ fn run_plan(
     });
 
     let mut cli = Command::new(env!("CARGO_BIN_EXE_hrafn"))
-        .args(["--tab", "5", "run", "-"])
-        .args(flags)
+        .args(args)
+        .current_dir(&scratch.0)
         .env("HRAFN_SOCKET", &socket)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -80,14 +89,14 @@ fn run_plan(
     cli.stdin
         .take()
         .unwrap()
-        .write_all(plan.as_bytes())
+        .write_all(input.as_bytes())
         .unwrap();
     let started = Instant::now();
     while cli.try_wait().unwrap().is_none() {
         if started.elapsed() >= Duration::from_secs(10) {
             let _ = cli.kill();
             let _ = cli.wait();
-            panic!("replay did not exit");
+            panic!("CLI did not exit");
         }
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -95,9 +104,84 @@ fn run_plan(
     let (pending, requests) = std::mem::take(&mut *state.lock().unwrap());
     assert!(
         pending.is_empty(),
-        "replay ended before all scripted replies were used"
+        "CLI ended before all scripted replies were used"
     );
     (output, requests)
+}
+
+#[test]
+fn cli_and_replay_share_aliases() {
+    let opened = json!({"id": 9, "title": "Opened"});
+    let (interactive, direct_requests) = run_cli(
+        &["--tab", "5", "tab", "new", "--background"],
+        "",
+        [Ok(opened.clone())],
+    );
+    assert!(interactive.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&interactive.stdout).unwrap(), opened);
+    assert_eq!(direct_requests.len(), 1);
+    assert_eq!(direct_requests[0].cmd, "open");
+    assert_eq!(
+        direct_requests[0].args,
+        json!({"url": "about:blank", "background": true})
+    );
+
+    let (replayed, replay_requests) = run_plan(
+        "tab new --background\ndblclick '#go'\n",
+        &["--keep-going"],
+        [
+            Ok(opened),
+            Err("still loading"),
+            Ok(json!("clicked")),
+            Ok(json!("stable")),
+        ],
+    );
+    assert_eq!(replayed.status.code(), Some(1));
+    assert_eq!(replay_requests[0], direct_requests[0]);
+    assert_eq!(
+        replay_requests[1..]
+            .iter()
+            .map(|r| (r.cmd.as_str(), r.tab))
+            .collect::<Vec<_>>(),
+        [("wait_stable", Some(9)), ("click", Some(9)), ("wait_stable", Some(9))],
+    );
+    assert_eq!(
+        replay_requests[2].args,
+        json!({"target": "#go", "at": null, "count": 2, "button": "left"})
+    );
+    let stdout = String::from_utf8(replayed.stdout).unwrap();
+    assert!(stdout.contains("action completed, but the page did not settle: still loading"));
+    assert!(stdout.ends_with("1 passed, 1 failed\n"));
+}
+
+#[test]
+fn preserves_plan_command_rules() {
+    let (output, requests) = run_plan(
+        "screenshot image.png\nreplay nested.plan\nwait invalid\nwait 0\nrecord stop missing/flow.plan\nnet body 20 --out missing/body.txt\n",
+        &["--keep-going"],
+        [
+            Ok(json!({"steps": [{"type": "keys", "combo": "Enter"}]})),
+            Ok(json!({"body": "test"})),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        requests.iter().map(|r| r.cmd.as_str()).collect::<Vec<_>>(),
+        ["record", "net"]
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        [
+            "FAIL line 1: screenshot image.png  (`screenshot` can't be used inside a plan)",
+            "FAIL line 2: replay nested.plan  (unknown command `replay` (see `hrafn help`))",
+            "FAIL line 3: wait invalid  (usage: wait <ms>)",
+            "ok   line 4: wait 0  (waited 0 ms)",
+            "ok   line 5: record stop missing/flow.plan  (ok)",
+            "ok   line 6: net body 20 --out missing/body.txt  (ok)",
+            "3 passed, 3 failed",
+        ]
+    );
 }
 
 #[test]

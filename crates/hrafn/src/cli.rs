@@ -1,13 +1,13 @@
 //! The `hrafn` command line client.
 
-use hrafn::paths;
+use crate::command::{self, BrowserCommand, Command, Context, Output, flag, opt};
 use base64::Engine;
-use hrafn_proto::command::{Click, Condition, WaitFor, WaitStable};
+use hrafn::{paths, transport};
+use hrafn_proto::browsers::{BROWSERS, Browser};
+use hrafn_proto::command::Click;
 use hrafn_proto::{HOST_NAME, Request, Response};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-use hrafn::transport;
-use hrafn_proto::browsers::{BROWSERS, Browser};
 use std::time::Duration;
 
 const HELP: &str = "\
@@ -161,300 +161,14 @@ pub fn run(args: Vec<String>) -> i32 {
                 Err(e) => fail(e),
             }
         }
-        "wait" => match rest.first().and_then(|m| m.parse::<u64>().ok()) {
-            Some(ms) => {
+        _ => match command::interpret(cmd, rest, Context::Interactive) {
+            Ok(Command::Wait(ms)) => {
                 std::thread::sleep(Duration::from_millis(ms));
                 0
             }
-            None => fail("usage: hrafn wait <milliseconds>"),
-        },
-        _ => match build(cmd, rest) {
-            Ok((name, a)) => send_and_print(&name, a, tab, raw_json, rest),
+            Ok(Command::Browser(request)) => send_and_print(request, tab, raw_json),
             Err(e) => fail(e),
         },
-    }
-}
-
-/// Take `--flag VALUE` out of `rest`.
-fn opt(rest: &mut Vec<String>, flag: &str) -> Option<String> {
-    let i = rest.iter().position(|a| a == flag)?;
-    if i + 1 < rest.len() {
-        let v = rest.remove(i + 1);
-        rest.remove(i);
-        Some(v)
-    } else {
-        rest.remove(i);
-        None
-    }
-}
-
-/// Take a bare `--flag` out of `rest`.
-fn flag(rest: &mut Vec<String>, f: &str) -> bool {
-    match rest.iter().position(|a| a == f) {
-        Some(i) => {
-            rest.remove(i);
-            true
-        }
-        None => false,
-    }
-}
-
-fn num(v: Option<String>, name: &str) -> Result<Option<u64>, String> {
-    v.map(|s| s.parse::<u64>().map_err(|_| format!("{name} needs a number"))).transpose()
-}
-
-/// "X,Y" -> [x, y]
-fn coords(s: &str) -> Result<[f64; 2], String> {
-    let (x, y) = s.split_once(',').ok_or_else(|| format!("expected X,Y but got `{s}`"))?;
-    let p = |v: &str| v.trim().parse::<f64>().ok().filter(|n| n.is_finite()).ok_or_else(|| format!("expected finite X,Y coordinates but got `{s}`"));
-    Ok([p(x)?, p(y)?])
-}
-
-/// `open` arguments. A background tab is created inactive, so the user's visible tab
-/// and window focus stay as they are; omitted when false to keep old requests unchanged.
-fn open_args(url: &str, background: bool) -> Value {
-    if background {
-        json!({ "url": url, "background": true })
-    } else {
-        json!({ "url": url })
-    }
-}
-
-fn need(rest: &[String], n: usize, usage: &str) -> Result<(), String> {
-    if rest.len() < n { Err(format!("usage: hrafn {usage}")) } else { Ok(()) }
-}
-
-/// Turn a command line into the extension command name and its arguments.
-#[cfg(test)]
-pub fn build_for_tests(cmd: &str, rest: &[String]) -> Result<(String, Value), String> {
-    build(cmd, rest)
-}
-
-pub(crate) fn build(cmd: &str, rest: &[String]) -> Result<(String, Value), String> {
-    let mut r: Vec<String> = rest.to_vec();
-    let out = |name: &str, a: Value| Ok((name.to_string(), a));
-    match cmd {
-        "status" | "tabs" | "back" | "forward" | "reload" | "detach" => out(cmd, json!({})),
-        "open" => {
-            let background = flag(&mut r, "--background");
-            need(&r, 1, "open <url> [--background]")?;
-            out(cmd, open_args(&r[0], background))
-        }
-        "navigate" => {
-            need(&r, 1, "navigate <url>")?;
-            out(cmd, json!({ "url": r[0] }))
-        }
-        "tab" => match r.first().map(String::as_str) {
-            Some("new") => {
-                let background = flag(&mut r, "--background");
-                out("open", open_args(r.get(1).map(String::as_str).unwrap_or("about:blank"), background))
-            }
-            Some("switch") => {
-                let id: i64 = r.get(1).and_then(|s| s.parse().ok()).ok_or("usage: hrafn tab switch <id>")?;
-                out("switch", json!({ "id": id }))
-            }
-            Some("close") => {
-                let id = r.get(1).map(|s| s.parse::<i64>().map_err(|_| "usage: hrafn tab close [id] (id must be a number)")).transpose()?;
-                out("close", json!({ "id": id }))
-            }
-            _ => Err("usage: hrafn tab new [url] | tab switch <id> | tab close [id]".into()),
-        },
-        "read" | "tree" | "text" => {
-            let max = num(opt(&mut r, "--max-chars"), "--max-chars")?;
-            let mode = if cmd != "read" {
-                cmd
-            } else if flag(&mut r, "--tree-only") {
-                "tree"
-            } else if flag(&mut r, "--text-only") {
-                "text"
-            } else {
-                "both"
-            };
-            out("read", json!({ "mode": mode, "ref": r.first(), "max_chars": max }))
-        }
-        "find" => {
-            let role = opt(&mut r, "--role");
-            need(&r, 1, "find <words> [--role ROLE]")?;
-            out("find", json!({ "query": r.join(" "), "role": role }))
-        }
-        "click" | "dblclick" | "rightclick" | "hover" => {
-            let at = opt(&mut r, "--at").map(|s| coords(&s)).transpose()?;
-            let count = if cmd == "dblclick" || flag(&mut r, "--double") {
-                2
-            } else if flag(&mut r, "--triple") {
-                3
-            } else {
-                1
-            };
-            let button = if cmd == "rightclick" || flag(&mut r, "--right") { "right" } else { Click::LEFT };
-            if at.is_none() {
-                need(&r, 1, &format!("{cmd} <target> | {cmd} --at X,Y"))?;
-            }
-            let name = if cmd == "hover" { "hover" } else { Click::NAME };
-            out(name, Click::args(r.first().map(String::as_str), at, count, button))
-        }
-        "drag" => {
-            let from_at = opt(&mut r, "--from-at").map(|s| coords(&s)).transpose()?;
-            let to_at = opt(&mut r, "--to-at").map(|s| coords(&s)).transpose()?;
-            let steps = num(opt(&mut r, "--steps"), "--steps")?;
-            let mut words = r.iter();
-            let from = if from_at.is_none() { words.next().cloned() } else { None };
-            let to = if to_at.is_none() { words.next().cloned() } else { None };
-            if (from.is_none() && from_at.is_none()) || (to.is_none() && to_at.is_none()) {
-                return Err("usage: hrafn drag <from> <to> (or --from-at X,Y / --to-at X,Y) [--steps N]".into());
-            }
-            out("drag", json!({ "from": from, "to": to, "from_at": from_at, "to_at": to_at, "steps": steps }))
-        }
-        "upload" => {
-            need(&r, 2, "upload <file-input target> <file>...")?;
-            let mut files = Vec::new();
-            for f in &r[1..] {
-                let p = std::fs::canonicalize(f).map_err(|e| format!("{f}: {e}"))?;
-                files.push(p.display().to_string());
-            }
-            out("upload", json!({ "target": r[0], "files": files }))
-        }
-        "focus" | "html" => {
-            need(&r, 1, &format!("{cmd} <target>"))?;
-            out(cmd, json!({ "target": r[0] }))
-        }
-        "wait-for" => {
-            let text = opt(&mut r, "--text");
-            let timeout = num(opt(&mut r, "--timeout"), "--timeout")?;
-            let gone = flag(&mut r, "--gone");
-            let condition = if let Some(text) = &text {
-                Condition::Text(text)
-            } else {
-                need(&r, 1, "wait-for <selector> | wait-for --text TEXT [--gone] [--timeout MS]")?;
-                Condition::Selector(&r[0])
-            };
-            out(WaitFor::NAME, WaitFor::args(condition, gone, timeout))
-        }
-        "diff" => out("diff", json!({})),
-        "style" => match r.first().map(String::as_str) {
-            Some("add") => {
-                need(&r, 2, "style add '<css>'")?;
-                out("style", json!({ "action": "add", "css": r[1..].join(" ") }))
-            }
-            Some("remove") => {
-                need(&r, 2, "style remove <id>")?;
-                out("style", json!({ "action": "remove", "id": r[1] }))
-            }
-            Some("clear") => out("style", json!({ "action": "clear" })),
-            _ => Err("usage: hrafn style add '<css>' | style remove <id> | style clear".into()),
-        },
-        "headers" => match r.first().map(String::as_str) {
-            None | Some("list") => out("headers", json!({ "action": "list" })),
-            Some("add") => {
-                need(&r, 3, "headers add <name> <value>")?;
-                out("headers", json!({ "action": "add", "name": r[1], "value": r[2..].join(" ") }))
-            }
-            Some("remove") => {
-                need(&r, 2, "headers remove <name>")?;
-                out("headers", json!({ "action": "remove", "name": r[1] }))
-            }
-            Some("clear") => out("headers", json!({ "action": "clear" })),
-            _ => Err("usage: hrafn headers [list] | headers add <name> <value> | headers remove <name> | headers clear".into()),
-        },
-        "override" => match r.first().map(String::as_str) {
-            None | Some("list") => out("override", json!({ "action": "list" })),
-            Some("clear") => out("override", json!({ "action": "clear" })),
-            Some("add") => {
-                let status = num(opt(&mut r, "--status"), "--status")?;
-                if status.is_some_and(|status| !(100..=599).contains(&status)) {
-                    return Err("--status must be an HTTP status code from 100 to 599".into());
-                }
-                let ctype = opt(&mut r, "--type");
-                let body = match (opt(&mut r, "--body"), opt(&mut r, "--file")) {
-                    (Some(b), _) => b,
-                    (None, Some(f)) => std::fs::read_to_string(&f).map_err(|e| format!("could not read {f}: {e}"))?,
-                    (None, None) => String::new(),
-                };
-                if body.len() > 900_000 {
-                    return Err("override bodies are limited to about 900 KB".into());
-                }
-                need(&r, 2, "override add <url-pattern> [--status N] [--type MIME] [--body TEXT | --file PATH]")?;
-                out("override", json!({ "action": "add", "pattern": r[1], "status": status, "content_type": ctype, "body": body }))
-            }
-            _ => Err("usage: hrafn override [list] | override add <url-pattern> ... | override clear".into()),
-        },
-        "sse" => {
-            let action = r.first().filter(|a| !a.starts_with("--")).cloned().unwrap_or_else(|| "log".into());
-            let filter = opt(&mut r, "--filter");
-            let limit = num(opt(&mut r, "--limit"), "--limit")?;
-            out("sse", json!({ "action": action, "filter": filter, "limit": limit, "clear": action == "clear" }))
-        }
-        "record" => match r.first().map(String::as_str) {
-            Some(a @ ("start" | "stop" | "status")) => out("record", json!({ "action": a })),
-            _ => Err("usage: hrafn record start | record stop [plan-file] | record status".into()),
-        },
-        "type" => {
-            need(&r, 2, "type <target> <text> [--append]")?;
-            let append = r.len() > 2 && r.last().is_some_and(|a| a == "--append");
-            if append {
-                r.pop();
-            }
-            out("type", json!({ "target": r[0], "text": r[1..].join(" "), "append": append }))
-        }
-        "select" => {
-            need(&r, 2, "select <target> <value>")?;
-            out("select", json!({ "target": r[0], "value": r[1] }))
-        }
-        "keys" => {
-            need(&r, 1, "keys <combo>")?;
-            out("keys", json!({ "combo": r[0] }))
-        }
-        "scroll" => {
-            let dir = r.first().map(String::as_str).unwrap_or("down");
-            if !["up", "down", "top", "bottom"].contains(&dir) {
-                return Err("usage: hrafn scroll <up|down|top|bottom>".into());
-            }
-            out("scroll", json!({ "dir": dir }))
-        }
-        "wait-stable" => {
-            let quiet = num(opt(&mut r, "--ms"), "--ms")?;
-            let timeout = num(opt(&mut r, "--timeout"), "--timeout")?;
-            out(WaitStable::NAME, WaitStable::args(quiet, timeout))
-        }
-        "screenshot" => {
-            let full = flag(&mut r, "--full");
-            out("screenshot", json!({ "full": full }))
-        }
-        "eval" => {
-            need(&r, 1, "eval <javascript>")?;
-            out("eval", json!({ "code": r.join(" ") }))
-        }
-        "console" => {
-            let limit = num(opt(&mut r, "--limit"), "--limit")?;
-            out("console", json!({ "limit": limit, "clear": flag(&mut r, "--clear") }))
-        }
-        "net" => {
-            let action = r.first().cloned().unwrap_or_else(|| "log".into());
-            if action == "body" {
-                need(&r, 2, "net body <request-id> [--out FILE]")?;
-                return out("net", json!({ "action": "body", "id": r[1] }));
-            }
-            if action != "log" && action != "clear" {
-                return Err("usage: hrafn net log [--filter TEXT] [--limit N] | net body <id> [--out FILE] | net clear".into());
-            }
-            let filter = opt(&mut r, "--filter");
-            let limit = num(opt(&mut r, "--limit"), "--limit")?;
-            out("net", json!({ "action": action, "filter": filter, "limit": limit }))
-        }
-        "cookies" => match r.first().map(String::as_str) {
-            Some("set") => {
-                need(&r, 2, "cookies set '<json>'")?;
-                let details: Value = serde_json::from_str(&r[1]).map_err(|e| format!("cookie JSON: {e}"))?;
-                out("cookies", json!({ "action": "set", "details": details }))
-            }
-            Some("delete") => {
-                need(&r, 3, "cookies delete <url> <name>")?;
-                out("cookies", json!({ "action": "delete", "url": r[1], "name": r[2] }))
-            }
-            Some(domain) => out("cookies", json!({ "action": "get", "domain": domain })),
-            None => Err("usage: hrafn cookies <domain> | cookies set '<json>' | cookies delete <url> <name>".into()),
-        },
-        other => Err(format!("unknown command `{other}` (see `hrafn help`)")),
     }
 }
 
@@ -489,8 +203,8 @@ fn exchange(mut client: transport::Client, cmd: &str, args: Value, tab: Option<i
     serde_json::from_str(&reply).map_err(|e| format!("unreadable reply: {e}"))
 }
 
-fn send_and_print(cmd: &str, args: Value, tab: Option<i64>, raw_json: bool, rest: &[String]) -> i32 {
-    let resp = match call(cmd, args, tab) {
+fn send_and_print(command: BrowserCommand<'_>, tab: Option<i64>, raw_json: bool) -> i32 {
+    let resp = match call(command.name, command.args, tab) {
         Ok(r) => r,
         Err(e) => return fail(e),
     };
@@ -498,34 +212,33 @@ fn send_and_print(cmd: &str, args: Value, tab: Option<i64>, raw_json: bool, rest
         return fail(resp.error.unwrap_or_else(|| "failed".into()));
     }
     let res = resp.result;
-    if cmd == "screenshot" {
-        return save_screenshot(&res, rest);
-    }
-    if cmd == "record" && res.get("steps").is_some() {
-        let plan = crate::plan::from_steps(res["start_url"].as_str().unwrap_or(""), res["steps"].as_array().map(Vec::as_slice).unwrap_or(&[]));
-        return match rest.get(1) {
-            Some(file) => match std::fs::write(file, &plan) {
-                Ok(()) => {
-                    println!("saved {} step(s) to {file}; replay with: hrafn run {file}", plan.lines().filter(|l| !l.starts_with('#')).count());
+    match command.output {
+        Output::Screenshot(file) => return save_screenshot(&res, file),
+        Output::Record(file) if res.get("steps").is_some() => {
+            let plan = crate::plan::from_steps(res["start_url"].as_str().unwrap_or(""), res["steps"].as_array().map(Vec::as_slice).unwrap_or(&[]));
+            return match file {
+                Some(file) => match std::fs::write(file, &plan) {
+                    Ok(()) => {
+                        println!("saved {} step(s) to {file}; replay with: hrafn run {file}", plan.lines().filter(|l| !l.starts_with('#')).count());
+                        0
+                    }
+                    Err(e) => fail(format!("could not write {file}: {e}")),
+                },
+                None => {
+                    print!("{plan}");
                     0
                 }
-                Err(e) => fail(format!("could not write {file}: {e}")),
-            },
-            None => {
-                print!("{plan}");
-                0
-            }
-        };
-    }
-    if cmd == "net" && res.get("body").is_some() {
-        return net_body(&res, rest);
+            };
+        }
+        Output::Net(file) if res.get("body").is_some() => return net_body(&res, file),
+        _ => {}
     }
     if raw_json {
         println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
         return 0;
     }
-    match cmd {
-        "tabs" => {
+    match command.output {
+        Output::Tabs => {
             for t in res.as_array().into_iter().flatten() {
                 println!(
                     "{} {:>10}  {}  {}",
@@ -536,7 +249,7 @@ fn send_and_print(cmd: &str, args: Value, tab: Option<i64>, raw_json: bool, rest
                 );
             }
         }
-        "read" => {
+        Output::Read => {
             if let Some(notice) = res["notice"].as_str() {
                 eprintln!("hrafn: {notice}");
             }
@@ -549,24 +262,24 @@ fn send_and_print(cmd: &str, args: Value, tab: Option<i64>, raw_json: bool, rest
                 }
             }
         }
-        "find" => {
+        Output::Find => {
             for m in res.as_array().into_iter().flatten() {
                 println!("{}  {} \"{}\"", m["ref"].as_str().unwrap_or(""), m["role"].as_str().unwrap_or(""), m["name"].as_str().unwrap_or(""));
             }
         }
-        "html" => println!("{}", res.as_str().unwrap_or_default()),
-        "console" => {
+        Output::Html => println!("{}", res.as_str().unwrap_or_default()),
+        Output::Console => {
             for e in res.as_array().into_iter().flatten() {
                 println!("[{}] {}", e["level"].as_str().unwrap_or("log"), e["text"].as_str().unwrap_or(""));
             }
         }
-        "sse" => {
+        Output::Sse => {
             for e in res.as_array().into_iter().flatten() {
                 let ev = e["event"].as_str().filter(|s| !s.is_empty()).unwrap_or("message");
                 println!("[{ev}] {}", e["data"].as_str().unwrap_or(""));
             }
         }
-        "net" => {
+        Output::Net(_) => {
             for e in res.as_array().into_iter().flatten() {
                 println!(
                     "{:<14} {:>4} {:6} {:10} {}",
@@ -587,7 +300,7 @@ fn send_and_print(cmd: &str, args: Value, tab: Option<i64>, raw_json: bool, rest
     0
 }
 
-fn net_body(res: &Value, rest: &[String]) -> i32 {
+fn net_body(res: &Value, out: Option<&str>) -> i32 {
     let body = res["body"].as_str().unwrap_or("");
     let bytes = if res["base64"].as_bool() == Some(true) {
         match base64::engine::general_purpose::STANDARD.decode(body) {
@@ -597,7 +310,6 @@ fn net_body(res: &Value, rest: &[String]) -> i32 {
     } else {
         body.as_bytes().to_vec()
     };
-    let out = rest.iter().position(|a| a == "--out").and_then(|i| rest.get(i + 1));
     match out {
         Some(path) => match std::fs::write(path, &bytes) {
             Ok(()) => {
@@ -741,13 +453,13 @@ fn ocr_cmd(mut r: Vec<String>, tab: Option<i64>, raw_json: bool) -> i32 {
     0
 }
 
-fn save_screenshot(res: &Value, rest: &[String]) -> i32 {
+fn save_screenshot(res: &Value, file: Option<&str>) -> i32 {
     let Some(data) = res["data"].as_str() else { return fail("the browser sent no image") };
     let bytes = match base64::engine::general_purpose::STANDARD.decode(data) {
         Ok(b) => b,
         Err(e) => return fail(format!("bad image data: {e}")),
     };
-    let path = rest.iter().find(|a| !a.starts_with("--")).cloned().unwrap_or_else(|| {
+    let path = file.map(str::to_owned).unwrap_or_else(|| {
         let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         format!("hrafn-{s}.png")
     });
@@ -836,67 +548,4 @@ fn doctor() -> i32 {
         }
     }
     if problems == 0 { 0 } else { 1 }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn b(cmd: &str, rest: &[&str]) -> Result<(String, Value), String> {
-        build(cmd, &rest.iter().map(|s| s.to_string()).collect::<Vec<_>>())
-    }
-
-    #[test]
-    fn builds_commands() {
-        assert_eq!(b("open", &["https://example.com"]).unwrap(), ("open".into(), json!({"url": "https://example.com"})));
-        assert_eq!(b("tab", &["new"]).unwrap().1["url"], "about:blank");
-        assert_eq!(b("open", &["--background", "https://example.com"]).unwrap().1, json!({"url": "https://example.com", "background": true}));
-        assert_eq!(b("open", &["https://example.com", "--background"]).unwrap().1, json!({"url": "https://example.com", "background": true}));
-        assert_eq!(b("tab", &["new", "--background"]).unwrap().1, json!({"url": "about:blank", "background": true}));
-        assert_eq!(b("tab", &["new", "https://example.com", "--background"]).unwrap().1, json!({"url": "https://example.com", "background": true}));
-        assert!(b("open", &["--background"]).is_err());
-        assert_eq!(b("tab", &["switch", "42"]).unwrap(), ("switch".into(), json!({"id": 42})));
-        assert_eq!(b("type", &["e3", "hello", "world", "--append"]).unwrap().1, json!({"target":"e3","text":"hello world","append":true}));
-        assert_eq!(b("read", &["--text-only"]).unwrap().1["mode"], "text");
-        assert_eq!(b("read", &["--max-chars", "500"]).unwrap().1["max_chars"], 500);
-        assert_eq!(b("net", &["log", "--filter", "api", "--limit", "5"]).unwrap().1, json!({"action":"log","filter":"api","limit":5}));
-        assert_eq!(b("cookies", &["example.com"]).unwrap().1, json!({"action":"get","domain":"example.com"}));
-    }
-
-    #[test]
-    fn builds_extra_commands() {
-        assert_eq!(b("dblclick", &["#a"]).unwrap().1, json!({"target":"#a","at":null,"count":2,"button":"left"}));
-        assert_eq!(b("click", &["--at", "10,20.5", "--right"]).unwrap().1, json!({"target":null,"at":[10.0,20.5],"count":1,"button":"right"}));
-        assert_eq!(b("drag", &["#a", "#b", "--steps", "5"]).unwrap().1, json!({"from":"#a","to":"#b","from_at":null,"to_at":null,"steps":5}));
-        assert_eq!(b("drag", &["--from-at", "1,2", "#b"]).unwrap().1["to"], "#b");
-        assert_eq!(b("wait-for", &["--text", "Done", "--gone"]).unwrap().1, json!({"selector":null,"text":"Done","gone":true,"timeout_ms":null}));
-        assert_eq!(b("style", &["add", "body", "{color:red}"]).unwrap().1["css"], "body {color:red}");
-        assert_eq!(b("headers", &["add", "X-Test", "yes"]).unwrap().1, json!({"action":"add","name":"X-Test","value":"yes"}));
-        assert_eq!(
-            b("override", &["add", "*/api/*", "--status", "503", "--body", "{}"]).unwrap().1,
-            json!({"action":"add","pattern":"*/api/*","status":503,"content_type":null,"body":"{}"})
-        );
-        assert_eq!(b("net", &["body", "123.4"]).unwrap().1, json!({"action":"body","id":"123.4"}));
-        assert_eq!(b("sse", &["--limit", "3"]).unwrap().1["action"], "log");
-        assert_eq!(b("record", &["start"]).unwrap().1, json!({"action":"start"}));
-    }
-
-    #[test]
-    fn rejects_bad_extra_input() {
-        assert!(b("click", &["--at", "10"]).is_err());
-        assert!(b("drag", &["#a"]).is_err());
-        assert!(b("wait-for", &[]).is_err());
-        assert!(b("record", &["pause"]).is_err());
-        assert!(b("override", &["add"]).is_err());
-        assert!(b("override", &["add", "*", "--file", "/no/such/file"]).is_err());
-    }
-
-    #[test]
-    fn rejects_bad_input() {
-        assert!(b("open", &[]).is_err());
-        assert!(b("scroll", &["sideways"]).is_err());
-        assert!(b("read", &["--max-chars", "lots"]).is_err());
-        assert!(b("cookies", &["set", "{not json"]).is_err());
-        assert!(b("frobnicate", &[]).is_err());
-    }
 }

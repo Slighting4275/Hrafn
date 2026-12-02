@@ -8,8 +8,9 @@
 //! keys Enter
 //! ```
 
-use crate::cli::{build, call};
-use hrafn_proto::command::{Click, WaitStable};
+use crate::cli::call;
+use crate::command::{self, Command, Context, ReplayEffect};
+use hrafn_proto::command::WaitStable;
 use serde_json::Value;
 use std::time::Duration;
 
@@ -123,11 +124,6 @@ pub fn from_steps(start_url: &str, steps: &[Value]) -> String {
     out
 }
 
-/// Commands after which a replay waits for the page to settle.
-const SETTLE_AFTER: [&str; 11] = [
-    "open", "navigate", "back", "forward", "reload", Click::NAME, "type", "select", "keys", "drag", "switch",
-];
-
 pub(crate) enum StepOutcome {
     Applied(String),
     InvalidSyntax(String),
@@ -172,29 +168,32 @@ pub(crate) fn replay(
 }
 
 fn apply_step(words: &[String], tab: &mut Option<i64>) -> Result<String, String> {
-    let cmd = words[0].as_str();
-    let args = &words[1..];
-    if cmd == "wait" {
-        let ms = args.first().and_then(|m| m.parse::<u64>().ok()).ok_or("usage: wait <ms>")?;
-        std::thread::sleep(Duration::from_millis(ms));
-        return Ok(format!("waited {ms} ms"));
-    }
-    if ["run", "doctor", "help", "screenshot"].contains(&cmd) {
-        return Err(format!("`{cmd}` can't be used inside a plan"));
-    }
-
-    let (name, args) = build(cmd, args)?;
-    let closed_tab = args["id"].as_i64().or(*tab);
-    let response = call(&name, args, *tab)?;
+    let request = match command::interpret(&words[0], &words[1..], Context::Plan)? {
+        Command::Wait(ms) => {
+            std::thread::sleep(Duration::from_millis(ms));
+            return Ok(format!("waited {ms} ms"));
+        }
+        Command::Browser(request) => request,
+    };
+    let response = call(request.name, request.args, *tab)?;
     if !response.ok {
         return Err(response.error.unwrap_or_else(|| "failed".into()));
     }
-    match name.as_str() {
-        "open" | "switch" => *tab = response.result["id"].as_i64(),
-        "close" if closed_tab == *tab => *tab = None,
-        _ => {}
-    }
-    if SETTLE_AFTER.contains(&name.as_str()) {
+    let settle = match request.replay {
+        ReplayEffect::None => false,
+        ReplayEffect::Settle => true,
+        ReplayEffect::SelectTabAndSettle => {
+            *tab = response.result["id"].as_i64();
+            true
+        }
+        ReplayEffect::ClearTabIfClosed(closed) => {
+            if closed.is_none() || closed == *tab {
+                *tab = None;
+            }
+            false
+        }
+    };
+    if settle {
         let settled = call(WaitStable::NAME, WaitStable::args(Some(300), Some(8000)), *tab).and_then(|response| {
             if response.ok {
                 Ok(())

@@ -1,6 +1,6 @@
 //! Randomized robustness tests for the CLI's parsers.
 
-use crate::{cli, ocr, plan, sites};
+use crate::{command, ocr, plan, sites};
 use hrafn_proto::fuzz::Rng;
 use serde_json::json;
 
@@ -67,13 +67,13 @@ fn command_building_never_panics() {
         let args: Vec<String> = (0..rng.below(6))
             .map(|_| if rng.below(2) == 0 { flags[rng.below(flags.len())].to_string() } else { rng.text(4) })
             .collect();
-        let _ = cli::build_for_tests(cmd, &args);
+        let _ = command::build_for_tests(cmd, &args);
     }
 }
 
 #[test]
 fn command_arguments_are_validated_before_acting() {
-    let build = |cmd, args: &[&str]| cli::build_for_tests(cmd, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let build = |cmd, args: &[&str]| command::build_for_tests(cmd, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
     assert!(build("tab", &["close", "oops"]).is_err());
     assert!(build("override", &["add", "*/x", "--status", "65736"]).is_err());
     assert!(build("click", &["--at", "NaN,1"]).is_err());

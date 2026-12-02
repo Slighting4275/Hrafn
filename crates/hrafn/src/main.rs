@@ -6,6 +6,7 @@
 
 mod chatgpt_answer;
 mod cli;
+mod command;
 mod ocr;
 mod plan;
 mod setup;

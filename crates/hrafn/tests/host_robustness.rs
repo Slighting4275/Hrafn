@@ -1,19 +1,34 @@
 //! Runs the real `hrafn-host` binary, plays the browser on its stdin/stdout and the
-//! CLI on its socket, and throws malformed input at both sides.
+//! CLI on its socket (a named pipe on Windows), and throws malformed input at both sides.
 
 use hrafn_proto::fuzz::Rng;
 use hrafn_proto::{Request, Response, frame};
+use hrafn::transport;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+/// The host's endpoint for this test: a socket in `dir`, or a pipe on Windows.
+fn endpoint(dir: &Path) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(format!(r"\\.\pipe\hrafn-host-test-{}", std::process::id()))
+    } else {
+        dir.join("hrafn.sock")
+    }
+}
+
+/// Is a host listening? (A pipe can't be checked without connecting to it.)
+fn listening(sock: &Path) -> bool {
+    if cfg!(windows) { transport::connect(sock).is_ok() } else { sock.exists() }
+}
 
 #[test]
 fn host_survives_garbage_and_routes_replies() {
     let dir = std::env::temp_dir().join(format!("hrafn-host-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let sock = dir.join("hrafn.sock");
+    let sock = endpoint(&dir);
     let mut host = Command::new(env!("CARGO_BIN_EXE_hrafn-host"))
         .arg("chrome-extension://abcdefghijklmnopabcdefghijklmnop/")
         .env("HRAFN_SOCKET", &sock)
@@ -23,7 +38,7 @@ fn host_survives_garbage_and_routes_replies() {
         .spawn()
         .unwrap();
     let start = Instant::now();
-    while !sock.exists() {
+    while !listening(&sock) {
         assert!(start.elapsed() < Duration::from_secs(10), "host never opened its socket");
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -61,8 +76,8 @@ fn host_survives_garbage_and_routes_replies() {
             let sock = sock.clone();
             std::thread::spawn(move || {
                 let mut rng = Rng::new(100 + c);
-                let stream = UnixStream::connect(&sock).unwrap();
-                stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+                let stream = transport::connect(&sock).unwrap();
+                transport::set_read_timeout(&stream, Duration::from_secs(20));
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut w = stream;
                 for i in 0..10u64 {
@@ -109,7 +124,7 @@ fn host_survives_garbage_and_routes_replies() {
     if exited.is_none() {
         let _ = host.kill();
     }
-    let socket_left = sock.exists();
+    let socket_left = listening(&sock);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(exited.is_some_and(|s| s.success()), "host did not exit when the browser closed the pipe");
     assert!(!socket_left, "host left its socket behind");

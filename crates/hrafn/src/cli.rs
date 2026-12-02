@@ -6,11 +6,13 @@ use hrafn_proto::command::{Click, Condition, WaitFor, WaitStable};
 use hrafn_proto::{HOST_NAME, Request, Response};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+use hrafn::transport;
+use hrafn_proto::browsers::{BROWSERS, Browser};
 use std::time::Duration;
 
 const HELP: &str = "\
-hrafn: drive your real Brave (or Chrome) from the terminal
+hrafn: drive your real browser (Brave, Chrome, Chromium, Edge, Vivaldi, Opera,
+Firefox or LibreWolf) from the terminal
 
 USAGE: hrafn [--tab ID] [--json] <command> [args]
 
@@ -92,8 +94,9 @@ Page styling
   style add '<css>' | style remove <id> | style clear
 
 Other
-  detach                       Stop debugging the current tab (removes Brave's banner)
+  detach                       Stop debugging the current tab (removes the debugging banner)
   doctor                       Check the install and the browser connection
+  setup [BROWSER]              Install (Windows) and walk through loading the extension
   help
 ";
 
@@ -136,6 +139,7 @@ pub fn run(args: Vec<String>) -> i32 {
             0
         }
         "doctor" => doctor(),
+        "setup" => crate::setup::run(&rest),
         "run" | "replay" => run_plan(rest, tab),
         "ocr" => ocr_cmd(rest.to_vec(), tab, raw_json),
         "chatgpt" | "linkedin" | "gdocs" => {
@@ -450,18 +454,28 @@ pub(crate) fn build(cmd: &str, rest: &[String]) -> Result<(String, Value), Strin
     }
 }
 
-const NOT_CONNECTED: &str = "Brave isn't connected to Hrafn.\n\
-  Check that the Hrafn extension is loaded and enabled in brave://extensions\n\
+const NOT_CONNECTED: &str = "No browser is connected to Hrafn.\n\
+  Check that the Hrafn extension is loaded and enabled in your browser's extensions page\n\
   (click its reload arrow), then try again. `hrafn doctor` shows details.";
 
-/// First socket with a live host behind it.
-fn connect() -> Option<UnixStream> {
-    paths::client_sockets().iter().find_map(|s| UnixStream::connect(s).ok())
+/// First endpoint with a live host behind it.
+fn connect() -> Option<transport::Stream> {
+    paths::client_sockets().iter().find_map(|s| transport::connect(s).ok())
 }
 
 pub(crate) fn call(cmd: &str, args: Value, tab: Option<i64>) -> Result<Response, String> {
     let stream = connect().ok_or_else(|| NOT_CONNECTED.to_string())?;
-    stream.set_read_timeout(Some(Duration::from_secs(160))).ok();
+    exchange(stream, cmd, args, tab)
+}
+
+/// Like `call`, but only through one endpoint (one browser's socket or pipe).
+pub(crate) fn call_at(endpoint: &std::path::Path, cmd: &str, args: Value) -> Result<Response, String> {
+    let stream = transport::connect(endpoint).map_err(|_| NOT_CONNECTED.to_string())?;
+    exchange(stream, cmd, args, None)
+}
+
+fn exchange(stream: transport::Stream, cmd: &str, args: Value, tab: Option<i64>) -> Result<Response, String> {
+    transport::set_read_timeout(&stream, Duration::from_secs(160));
     let req = Request { id: 1, cmd: cmd.into(), args, tab };
     let mut line = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
     line.push(b'\n');
@@ -745,35 +759,55 @@ fn save_screenshot(res: &Value, rest: &[String]) -> i32 {
     }
 }
 
+/// The host manifest a browser reads, for browsers that look installed.
+#[cfg(not(windows))]
+fn host_manifest_path(browser: &Browser) -> Option<std::path::PathBuf> {
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let path = home.join(browser.linux_hosts).join(format!("{HOST_NAME}.json"));
+    (home.join(browser.linux_config).is_dir() || path.is_file()).then_some(path)
+}
+
+/// The host manifest a browser reads: the file its registry key names.
+#[cfg(windows)]
+fn host_manifest_path(browser: &Browser) -> Option<std::path::PathBuf> {
+    browser.windows_keys.iter().find_map(|key| {
+        let out = std::process::Command::new("reg")
+            .args(["query", &format!(r"HKCU\{key}\NativeMessagingHosts\{HOST_NAME}"), "/ve"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())?;
+        // "    (Default)    REG_SZ    C:\...\com.hrafn.host.json"
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        text.lines().find_map(|l| l.split_once("REG_SZ").map(|(_, v)| std::path::PathBuf::from(v.trim())))
+    })
+}
+
 /// Report what is installed and whether the browser is connected.
 fn doctor() -> i32 {
-    let home = std::env::var("HOME").unwrap_or_default();
     let mut problems = 0;
     println!("hrafn {}", env!("CARGO_PKG_VERSION"));
     let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
     println!("program:  {exe}");
-    for (browser, dir) in [
-        ("Brave", ".config/BraveSoftware/Brave-Browser/NativeMessagingHosts"),
-        ("Chrome", ".config/google-chrome/NativeMessagingHosts"),
-    ] {
-        let path = format!("{home}/{dir}/{HOST_NAME}.json");
+    for browser in BROWSERS {
+        let Some(path) = host_manifest_path(browser) else { continue };
+        let name = browser.name;
         match std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
             Some(m) => {
                 let target = m["path"].as_str().unwrap_or("");
                 let ok = std::path::Path::new(target).is_file();
+                let allows = if m["allowed_origins"].is_null() { &m["allowed_extensions"] } else { &m["allowed_origins"] };
                 println!(
-                    "{browser:7} host file ok, runs {target}{}, allows {}",
+                    "{name:9} host file ok, runs {target}{}, allows {allows}",
                     if ok { "" } else { "  (MISSING PROGRAM)" },
-                    m["allowed_origins"]
                 );
                 if !ok {
                     problems += 1;
                 }
             }
-            None => println!("{browser:7} host file not installed ({path})"),
+            None => println!("{name:9} host file not installed ({})", path.display()),
         }
     }
-    let host = std::path::Path::new(paths::SYSTEM_HOST);
+    let host = paths::system_host();
     if host.is_file() {
         println!("host:     {} present", host.display());
     } else {

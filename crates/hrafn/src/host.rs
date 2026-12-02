@@ -1,13 +1,12 @@
-//! Native messaging host. Brave starts this when the extension calls
-//! `chrome.runtime.connectNative("com.hrafn.host")` and keeps it alive while the
+//! Native messaging host. The browser starts this when the extension calls
+//! `runtime.connectNative("com.hrafn.host")` and keeps it alive while the
 //! extension holds the port open.
 
 use crate::paths;
+use crate::transport::{Listener, Stream};
 use hrafn_proto::{Request, Response, frame};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -84,21 +83,17 @@ fn now() -> String {
 
 pub fn run(origin: &str) -> i32 {
     let sock = paths::host_socket();
-    if let Some(dir) = sock.parent() {
+    if let Some(dir) = paths::log_for(&sock).parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    // The newest browser connection wins: a stale socket from a crashed host, or
-    // one from an older connection, is replaced.
-    let _ = std::fs::remove_file(&sock);
-    let listener = match UnixListener::bind(&sock) {
+    let mut listener = match Listener::bind(&sock) {
         Ok(l) => l,
         Err(e) => {
             log(&format!("cannot listen on {}: {e}", sock.display()));
             return 1;
         }
     };
-    let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
-    let my_inode = std::fs::metadata(&sock).map(|m| m.ino()).ok();
+    let cleanup = listener.cleanup(&sock);
     log(&format!("started for {origin}, listening on {}", sock.display()));
 
     let pending: Arc<Pending> = Arc::default();
@@ -108,7 +103,6 @@ pub fn run(origin: &str) -> i32 {
     // Browser -> host: route each reply to the client waiting for it.
     {
         let pending = pending.clone();
-        let sock = sock.clone();
         std::thread::spawn(move || {
             let mut stdin = std::io::stdin().lock();
             loop {
@@ -127,24 +121,27 @@ pub fn run(origin: &str) -> i32 {
                     }
                 }
             }
-            // Only remove the socket if it is still ours (a newer host may own it).
-            if std::fs::metadata(&sock).map(|m| m.ino()).ok() == my_inode {
-                let _ = std::fs::remove_file(&sock);
-            }
+            cleanup.remove();
             pending.close();
             std::process::exit(0);
         });
     }
 
-    for conn in listener.incoming() {
-        let Ok(stream) = conn else { continue };
+    loop {
+        let stream = match listener.accept() {
+            Ok(s) => s,
+            Err(e) => {
+                log(&format!("accept failed: {e}"));
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
         let (pending, out, next_id) = (pending.clone(), out.clone(), next_id.clone());
         std::thread::spawn(move || serve_client(stream, pending, out, next_id));
     }
-    0
 }
 
-fn serve_client(stream: UnixStream, pending: Arc<Pending>, out: Arc<Mutex<std::io::Stdout>>, next_id: Arc<AtomicU64>) {
+fn serve_client(stream: Stream, pending: Arc<Pending>, out: Arc<Mutex<std::io::Stdout>>, next_id: Arc<AtomicU64>) {
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,

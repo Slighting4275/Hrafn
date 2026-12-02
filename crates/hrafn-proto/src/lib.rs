@@ -1,18 +1,19 @@
 //! Messages shared by the `hrafn` CLI, the native host and the browser extension.
 //!
-//! Path of a command: CLI --(unix socket, one JSON line)--> host
+//! Path of a command: CLI --(unix socket or Windows named pipe, one JSON line)--> host
 //! --(native messaging frame)--> extension, and the reply comes back the same way.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod browsers;
 pub mod command;
 
 /// Random-input test helpers (public so every crate's tests can use them).
 #[doc(hidden)]
 pub mod fuzz;
 
-/// Name Brave/Chrome use to find the native host manifest.
+/// Name browsers use to find the native host manifest.
 pub const HOST_NAME: &str = "com.hrafn.host";
 
 /// A command for the extension.

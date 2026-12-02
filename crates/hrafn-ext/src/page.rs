@@ -7,7 +7,10 @@ use serde_json::{Value, json};
 pub(crate) const DEFAULT_MAX_CHARS: usize = 30_000;
 pub(crate) const EXTENSION_FRAME_DENIED: &str =
     "Cannot access a chrome-extension:// URL of different extension";
-pub(crate) const PAGE_FALLBACK_NOTICE: &str = "Another extension's frame blocks the debugger. Use page text and CSS selectors for main-page controls.";
+pub(crate) const PAGE_FALLBACK_NOTICE: &str = "The debugger is not available on this page (Firefox gives extensions none; in Chromium another extension's frame can block it). Use page text and CSS selectors for main-page controls.";
+/// Firefox and its relatives give extensions no debugger API, so Hrafn works
+/// through page scripts there. Commands that need the debugger say so.
+pub(crate) const NO_DEBUGGER: &str = "this browser gives extensions no debugger";
 
 const DOCUMENT_CHANGED: &str = "the web page changed before Hrafn could act";
 
@@ -62,8 +65,11 @@ fn debugger_result<T>(result: Result<T, String>) -> Result<Option<T>, String> {
     }
 }
 
+/// Errors that mean "use the main-page adapter": the browser has no debugger API
+/// (Firefox), or another extension's frame blocks it (Chromium).
 fn extension_frame_denied(error: &str) -> bool {
-    error.starts_with(EXTENSION_FRAME_DENIED)
+    error.contains(NO_DEBUGGER)
+        || error.starts_with(EXTENSION_FRAME_DENIED)
         || error
             .split_once(": ")
             .is_some_and(|(_, reason)| reason == EXTENSION_FRAME_DENIED)
@@ -474,6 +480,40 @@ mod tests {
                 .unwrap_err()
                 .contains("Only a single click by CSS selector")
         );
+    }
+
+    #[test]
+    fn browsers_without_a_debugger_use_the_main_page() {
+        let page = ScriptedPage::new([
+            ("check", Err(NO_DEBUGGER)),
+            tab(),
+            ("click", Ok(Value::Null)),
+            tab(),
+        ]);
+        assert!(
+            page.run("click", json!({"target": "#go", "at": null, "count": 1, "button": "left"}))
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .starts_with("clicked #go")
+        );
+
+        let page = ScriptedPage::new([
+            ("check", Err(NO_DEBUGGER)),
+            tab(),
+            ("read", Ok(json!("Page text"))),
+        ]);
+        let read = page.run("read", json!({"mode": "both"})).unwrap();
+        assert_eq!(read["text"], "Page text");
+        assert_eq!(read["notice"], PAGE_FALLBACK_NOTICE);
+
+        // A wrapped error (the attach path prefixes context) still counts.
+        let page = ScriptedPage::new([
+            ("check", Err("could not attach: this browser gives extensions no debugger")),
+            tab(),
+            ("html", Ok(json!("<p>hi</p>"))),
+        ]);
+        assert_eq!(page.run("html", json!({"target": "p"})), Ok(json!("<p>hi</p>")));
     }
 
     #[test]

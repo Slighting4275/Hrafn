@@ -1,2 +1,4 @@
 /target
 /extension/dist
+/extension/dist-firefox
+/extension/dist-firefox.xpi

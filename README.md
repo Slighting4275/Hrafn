@@ -1,8 +1,13 @@
 # Hrafn
 
-Drive your real Brave (or Chrome) from the terminal: open pages, read them,
-click, type, take screenshots, and watch console and network activity. Your own
-browser, logins and profile, nothing sent anywhere.
+Drive your real browser from the terminal: open pages, read them, click, type,
+take screenshots, and watch console and network activity. Your own browser,
+logins and profile, nothing sent anywhere.
+
+Runs on Linux and Windows, with Brave, Chrome, Chromium, Edge, Vivaldi, Opera,
+Firefox and LibreWolf. Chromium-family browsers get every command; Firefox and
+LibreWolf get the commands page scripts can do (see
+[Firefox and LibreWolf](#firefox-and-librewolf)).
 
 The command line tool and native host are Rust binaries. The browser extension
 runs Rust compiled to WebAssembly. JavaScript starts the extension and runs
@@ -11,12 +16,17 @@ the recorder and basic page actions in the browser.
 ## How it works
 
 ```
-hrafn (CLI) ──unix socket──▶ hrafn-host ──native messaging──▶ extension (Rust/WASM)
-                                                                          │
-                                                          chrome.debugger (DevTools Protocol)
-                                                                          ▼
-                                                                     your tabs
+hrafn (CLI) ──unix socket / named pipe──▶ hrafn-host ──native messaging──▶ extension (Rust/WASM)
+                                                                                     │
+                                                 chrome.debugger (DevTools Protocol), or page scripts in Firefox
+                                                                                     ▼
+                                                                                your tabs
 ```
+
+On Linux the CLI reaches the host through a Unix socket in the browser's config
+folder (mode 0600). On Windows it is a named pipe whose access list admits only
+your user, and the CLI refuses a pipe served by anyone else, so another account
+can't claim the name first.
 
 The extension controls tabs through the browser's debugger API. While a tab is
 attached, Brave shows a "Hrafn started debugging this browser" bar;
@@ -59,10 +69,60 @@ cargo xtask install
 ```
 
 `install` builds everything, puts `hrafn` in `~/.local/bin`, registers the native
-host with Brave and Chrome, copies the extension to `~/Downloads/Hrafn-Extension`
-and prints the one `sudo` command for the system host. Then in
-`brave://extensions`: turn on Developer mode, click **Load unpacked**, and pick
-`Downloads/Hrafn-Extension`. Check with `hrafn doctor`.
+host with every installed browser, copies the extension to
+`~/Downloads/Hrafn-Extension` (Firefox: `Hrafn-Extension-Firefox` and
+`Hrafn-Extension-Firefox.xpi`) and prints the one `sudo` command for the system
+host. Then it runs `hrafn setup`.
+
+### Loading the extension: `hrafn setup`
+
+Browsers only install extensions from their stores by themselves, so loading
+Hrafn takes a few clicks. `hrafn setup` opens your browser's extensions page (and
+the extension folder), prints exactly what to click, and waits until the browser
+connects:
+
+```sh
+hrafn setup            # the first installed browser
+hrafn setup firefox    # or brave, chrome, chromium, edge, vivaldi, opera, librewolf
+hrafn setup --no-open --no-wait   # just print the steps
+```
+
+- **Chromium family:** turn on Developer mode, click **Load unpacked**, pick the folder.
+- **LibreWolf:** set `xpinstall.signatures.required` to false in `about:config`,
+  then install `Hrafn-Extension-Firefox.xpi` from `about:addons`. It stays installed.
+- **Firefox:** `about:debugging` → **Load Temporary Add-on** → pick `manifest.json`
+  in `Hrafn-Extension-Firefox`. Firefox keeps only Mozilla-signed add-ons, so this
+  lasts until Firefox closes (ESR, Developer Edition and Nightly can keep it, like LibreWolf).
+
+Check the install any time with `hrafn doctor`.
+
+### Windows
+
+Build the Windows release on Linux (needs [zig](https://ziglang.org) and
+`rustup target add x86_64-pc-windows-gnu`):
+
+```sh
+cargo xtask windows    # -> target/hrafn-windows.zip
+```
+
+People unzip it and double-click `setup.cmd` (no administrator rights needed).
+`hrafn setup` copies Hrafn to `%LOCALAPPDATA%\Programs\hrafn`, registers it with
+every browser under `HKEY_CURRENT_USER`, adds it to PATH, and then walks through
+loading the extension as above. Windows has no browser sandbox like firejail, so
+there is no root step.
+
+### Firefox and LibreWolf
+
+Firefox gives extensions no debugger API, so Hrafn works through page scripts
+there: `status`, `tabs`, `open`, `navigate`, `back`, `forward`, `reload`, `tab`,
+`read` (page text), `html`, `click`/`type`/`focus`/`select` by CSS selector,
+`wait-for`, `eval` (in the page's own context, under its content security
+policy), `screenshot` (the visible area) and `cookies`. Accessibility refs,
+coordinate clicks, keys, console and network logs, recording, and request
+interception need the debugger; those commands say so. The Firefox add-on is
+Manifest V2, which Firefox keeps supporting: it gets site access at install and
+can take screenshots, which a V3 add-on in Firefox can't do without a click on
+its own button.
 
 ## Commands
 
@@ -159,8 +219,25 @@ cargo test --workspace --locked
 cargo check --locked -p hrafn-ext --target wasm32-unknown-unknown
 cargo xtask e2e --unsandboxed
 cargo xtask e2e
+cargo xtask e2e-firefox
 cargo xtask bench --samples 5
 ```
+
+Windows, cross-built and run under [Wine](https://www.winehq.org) (zig as the
+C compiler and linker; `cargo xtask windows` writes the same wrappers to
+`target/zig-windows`):
+
+```sh
+cargo xtask windows   # also creates target/zig-windows
+export PATH=$PWD/target/zig-windows/bin:$PATH \
+  CC_x86_64_pc_windows_gnu=$PWD/target/zig-windows/cc-windows.sh AR_x86_64_pc_windows_gnu="zig ar" \
+  CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=$PWD/target/zig-windows/cc-windows.sh
+cargo test -p hrafn --target x86_64-pc-windows-gnu --config "target.x86_64-pc-windows-gnu.runner='wine'"
+```
+
+`e2e-firefox` loads the add-on into a throwaway headless LibreWolf or Firefox
+(set `FIREFOX_BIN`) the way people do, as a temporary add-on, with its own HOME
+and config folders, and drives a local test page through the real host and CLI.
 
 Browser tests and benchmarks build Hrafn and run headlessly in a throwaway Brave
 profile against a local test site. Both print the source SHA-256 for the build

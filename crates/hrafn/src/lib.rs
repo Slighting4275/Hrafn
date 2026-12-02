@@ -2,3 +2,6 @@
 
 pub mod host;
 pub mod paths;
+pub mod transport;
+#[cfg(windows)]
+mod windows;

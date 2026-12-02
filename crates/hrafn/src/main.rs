@@ -8,6 +8,7 @@ mod chatgpt_answer;
 mod cli;
 mod ocr;
 mod plan;
+mod setup;
 mod sites;
 
 fn main() {

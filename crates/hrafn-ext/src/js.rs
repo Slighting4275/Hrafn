@@ -14,9 +14,16 @@ pub fn get(obj: &JsValue, key: &str) -> JsValue {
     Reflect::get(obj, &JsValue::from_str(key)).unwrap_or(JsValue::UNDEFINED)
 }
 
-/// `path(&["chrome", "tabs"])` is `globalThis.chrome.tabs`.
+/// `path(&["chrome", "tabs"])` is `globalThis.chrome.tabs`, or `browser.tabs` in
+/// Firefox: there `browser.*` returns promises in every manifest version, while
+/// `chrome.*` takes callbacks in Manifest V2. Chrome has no `browser`.
 pub fn path(p: &[&str]) -> JsValue {
-    p.iter().fold(global(), |o, k| if o.is_undefined() { o } else { get(&o, k) })
+    let root = match p.first() {
+        Some(&"chrome") if get(&global(), "browser").is_object() => "browser",
+        Some(first) => first,
+        None => return global(),
+    };
+    p[1..].iter().fold(get(&global(), root), |o, k| if o.is_undefined() { o } else { get(&o, k) })
 }
 
 pub fn err_text(e: JsValue) -> String {

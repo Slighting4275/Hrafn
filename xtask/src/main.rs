@@ -1,20 +1,27 @@
 //! Build, install and test Hrafn. Run with `cargo xtask <command>`.
 //!
-//!   build    CLI/host binary + extension (Rust -> WASM) into extension/dist
-//!   install  build, copy `hrafn` to ~/.local/bin, register the native host with
-//!            Brave and Chrome, and copy the extension to ~/Downloads/Hrafn-Extension
+//!   build    CLI/host binary + extension (Rust -> WASM) into extension/dist, and the
+//!            Firefox build into extension/dist-firefox (+ .xpi)
+//!   install  build, copy `hrafn` to ~/.local/bin, register the native host with every
+//!            installed browser, copy the extension to ~/Downloads/Hrafn-Extension*,
+//!            then run `hrafn setup` to walk through loading it
+//!   windows  cross-build the Windows release (target/hrafn-windows.zip) with zig
+//!   e2e-firefox  end-to-end test of the Firefox build in a throwaway headless LibreWolf
 //!   e2e      end-to-end test in a throwaway headless Brave (your browser is untouched),
 //!            sandboxed exactly like your Brave (needs the system host installed);
 //!            `e2e --unsandboxed` runs Brave without its firejail wrapper
 //!   bench    time verified CLI commands in a throwaway headless Brave
 
 mod e2e;
+mod e2e_firefox;
+mod pack;
 
 use base64::Engine;
 use sha2::{Digest, Sha256};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use hrafn_proto::browsers::{BROWSERS, Family};
 
 pub fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
@@ -103,11 +110,29 @@ fn source_digest() -> io::Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
+/// The Firefox build of the extension.
+pub fn dist_firefox() -> PathBuf {
+    root().join("extension/dist-firefox")
+}
+
 pub fn build() {
     compile();
     let dist = dist();
     let _ = std::fs::remove_dir_all(&dist);
     package_extension(&dist);
+    pack::package_firefox(&dist, &dist_firefox());
+}
+
+/// The Windows release, cross-built with zig (needs `zig` and the Rust target
+/// x86_64-pc-windows-gnu: `rustup target add x86_64-pc-windows-gnu`).
+fn windows() {
+    build();
+    let root = root();
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(&root).args(["build", "--locked", "--release", "-p", "hrafn", "--target", pack::WINDOWS_TARGET]);
+    pack::windows_cross_env(&mut cmd, &root);
+    run(&mut cmd);
+    pack::windows_release(&root, &dist(), &dist_firefox());
 }
 
 fn compile() {
@@ -145,16 +170,15 @@ fn package_extension(dist: &Path) {
     eprintln!("extension ID {}  ->  {}", extension_id(), dist.display());
 }
 
-/// Native host manifest pointing the browser at `program`.
+/// Chromium native host manifest pointing the browser at `program`.
 pub fn host_manifest(program: &Path) -> String {
-    serde_json::to_string_pretty(&serde_json::json!({
-        "name": "com.hrafn.host",
-        "description": "Hrafn native host",
-        "path": program,
-        "type": "stdio",
-        "allowed_origins": [format!("chrome-extension://{}/", extension_id())]
-    }))
-    .unwrap()
+    host_manifest_for(Family::Chromium, program)
+}
+
+/// Native host manifest for a browser family.
+pub fn host_manifest_for(family: Family, program: &Path) -> String {
+    let m = hrafn_proto::browsers::host_manifest(family, &program.to_string_lossy(), &extension_id());
+    serde_json::to_string_pretty(&m).unwrap()
 }
 
 /// Where the browser-side host must live: sandboxes (firejail's AppArmor profile)
@@ -194,31 +218,28 @@ fn copy_extension(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn install() {
+fn install(run_setup: bool) {
     build();
     let home = home();
     // The command you type.
     install_program(&cli_binary(), &home.join(".local/bin/hrafn"));
 
-    // Register the system host with each browser, and make the socket folder in the
-    // browser's config folder (sandboxed browsers can write there; the CLI can reach it).
-    for (profile_dir, socket_dir) in [
-        (".config/BraveSoftware/Brave-Browser", ".config/BraveSoftware/hrafn"),
-        (".config/google-chrome", ".config/google-chrome/hrafn"),
-    ] {
-        let profile_root = home.join(profile_dir);
-        if !profile_root.is_dir() {
+    // Register the system host with each installed browser, and make the socket
+    // folder in the browser's config folder (sandboxed browsers can write there; the
+    // CLI can reach it).
+    for browser in BROWSERS {
+        if !home.join(browser.linux_config).is_dir() {
             continue;
         }
-        let sd = home.join(socket_dir);
+        let sd = home.join(browser.linux_socket);
         std::fs::create_dir_all(&sd).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&sd, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let nm = profile_root.join("NativeMessagingHosts");
+        let nm = home.join(browser.linux_hosts);
         std::fs::create_dir_all(&nm).unwrap();
-        let file = nm.join("com.hrafn.host.json");
-        std::fs::write(&file, host_manifest(Path::new(SYSTEM_HOST))).unwrap();
-        eprintln!("registered {}", file.display());
+        let file = nm.join(format!("{}.json", hrafn_proto::HOST_NAME));
+        std::fs::write(&file, host_manifest_for(browser.family, Path::new(SYSTEM_HOST))).unwrap();
+        eprintln!("registered with {}: {}", browser.name, file.display());
     }
     if system_host_current() {
         eprintln!("system host {SYSTEM_HOST} is up to date");
@@ -227,15 +248,32 @@ fn install() {
     }
 
     // Brave's folder picker only shows XDG folders, so the extension goes to Downloads.
-    let copy = home.join("Downloads/Hrafn-Extension");
-    copy_extension(&dist(), &copy).unwrap();
-    eprintln!("extension copied to {} (load it in brave://extensions with Developer mode on)", copy.display());
+    // `hrafn setup` looks for these exact names (crates/hrafn/src/paths.rs).
+    let downloads = home.join("Downloads");
+    let chromium = downloads.join("Hrafn-Extension");
+    let firefox = downloads.join("Hrafn-Extension-Firefox");
+    copy_extension(&dist(), &chromium).unwrap();
+    copy_extension(&dist_firefox(), &firefox).unwrap();
+    std::fs::copy(pack::xpi_path(&dist_firefox()), pack::xpi_path(&firefox)).unwrap();
+    eprintln!("extension copied to {} (Firefox: {} and {})", chromium.display(), firefox.display(), pack::xpi_path(&firefox).display());
+
+    if !run_setup {
+        return;
+    }
+    if !system_host_current() {
+        eprintln!("After the sudo step above, run `hrafn setup` to load the extension in your browser.");
+        return;
+    }
+    // Walk the user through loading the extension (prints the clicks, waits for it).
+    let _ = Command::new(home.join(".local/bin/hrafn")).arg("setup").status();
 }
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("build") => build(),
-        Some("install") => install(),
+        Some("install") => install(!std::env::args().any(|a| a == "--no-setup")),
+        Some("windows") => windows(),
+        Some("e2e-firefox") => std::process::exit(e2e_firefox::run()),
         Some("e2e") => {
             let code = e2e::run(std::env::args().any(|a| a == "--unsandboxed"));
             std::process::exit(code);
@@ -245,7 +283,7 @@ fn main() {
             std::process::exit(code);
         }
         Some("id") => println!("{}", extension_id()),
-        _ => eprintln!("usage: cargo xtask <build|install|e2e|bench|id>"),
+        _ => eprintln!("usage: cargo xtask <build|install [--no-setup]|windows|e2e|e2e-firefox|bench|id>"),
     }
 }
 

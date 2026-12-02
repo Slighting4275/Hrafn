@@ -380,7 +380,7 @@ fn run_suite(c: &mut Ctx<'_>, site: &str, session: &mut BrowserSession) -> i32 {
     // Give the host a moment to notice the browser is gone and remove its socket.
     std::thread::sleep(Duration::from_millis(500));
     let (ok, _, err) = c.h(&["status"]);
-    if !ok && err.contains("isn't connected") {
+    if !ok && err.contains("No browser is connected") {
         eprintln!("PASS clear message when the browser is gone");
     } else {
         eprintln!("FAIL message when the browser is gone: {err}");

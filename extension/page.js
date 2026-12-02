@@ -126,3 +126,21 @@ export function pageAction(expectedUrl, command, args) {
     return fail(error.message);
   }
 }
+
+// `hrafn eval` in browsers without a debugger (Firefox). The browser serializes
+// this function into the page's own world, where the code runs under the page's
+// content security policy, like the page's own scripts. Keep it self-contained.
+export async function mainWorldEval(code) {
+  try {
+    let value = (0, eval)(code);
+    if (value && typeof value.then === 'function') value = await value;
+    if (value === undefined) return { value: null };
+    try {
+      return { value: JSON.parse(JSON.stringify(value) ?? 'null') };
+    } catch {
+      return { value: String(value) };
+    }
+  } catch (error) {
+    return { error: String(error?.message ?? error) };
+  }
+}

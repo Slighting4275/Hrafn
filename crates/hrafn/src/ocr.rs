@@ -26,6 +26,13 @@ const MODELS: [ModelFile; 2] = [
     },
 ];
 
+#[cfg(windows)]
+fn models_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_default();
+    base.join("hrafn").join("models")
+}
+
+#[cfg(not(windows))]
 fn models_dir() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")
         .filter(|d| !d.is_empty())

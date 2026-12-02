@@ -82,15 +82,18 @@ impl BrowserSession {
 
         // Chromium looks up native hosts in its standard config directory
         // independently of --user-data-dir. Give the test its own config too.
+        // Registered for Brave, Chromium and Chrome, so BRAVE_BIN can name any of them.
         let config = self.path().join("config");
-        let registration = config.join("BraveSoftware/Brave-Browser/NativeMessagingHosts");
-        fs::create_dir_all(&registration)
-            .map_err(|e| format!("create test host directory: {e}"))?;
-        fs::write(
-            registration.join("com.hrafn.host.json"),
-            crate::host_manifest(host),
-        )
-        .map_err(|e| format!("register test host: {e}"))?;
+        for dir in ["BraveSoftware/Brave-Browser", "chromium", "google-chrome"] {
+            let registration = config.join(dir).join("NativeMessagingHosts");
+            fs::create_dir_all(&registration)
+                .map_err(|e| format!("create test host directory: {e}"))?;
+            fs::write(
+                registration.join("com.hrafn.host.json"),
+                crate::host_manifest(host),
+            )
+            .map_err(|e| format!("register test host: {e}"))?;
+        }
 
         let ext = self.path().join("ext");
         crate::package_extension(&ext);

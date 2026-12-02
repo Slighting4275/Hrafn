@@ -3,7 +3,7 @@
 use crate::js::{self, call, from_js, get, now, sleep, to_js};
 use crate::debugger::{BrowserDebugger, Recording, Tab, Tabs};
 use crate::navigation::{self, ObservedTab};
-use crate::page::{self, DEFAULT_MAX_CHARS, EXTENSION_FRAME_DENIED, PAGE_FALLBACK_NOTICE, PageAdapter, arg, arg_str, bounded_text, js_str};
+use crate::page::{self, DEFAULT_MAX_CHARS, EXTENSION_FRAME_DENIED, NO_DEBUGGER, PAGE_FALLBACK_NOTICE, PageAdapter, arg, arg_str, bounded_text, js_str};
 use crate::{ax, keys};
 use hrafn_proto::Request;
 use hrafn_proto::command::{Click, TargetPoint};
@@ -20,6 +20,7 @@ const LOG_CAP: usize = 2000;
 #[derive(Default)]
 struct State {
     page_action: Option<Function>,
+    main_eval: Option<Function>,
     tabs: Tabs,
     style_seq: u32,
     click_seq: u64,
@@ -100,8 +101,11 @@ fn closure1(f: impl FnMut(JsValue) + 'static) -> JsValue {
 // ------------------------------------------------------------------ startup
 
 #[wasm_bindgen]
-pub fn start(page_action: Function) {
-    with(|s| s.page_action = Some(page_action));
+pub fn start(page_action: Function, main_eval: Option<Function>) {
+    with(|s| {
+        s.page_action = Some(page_action);
+        s.main_eval = main_eval;
+    });
     // Debugger events: console and network logging.
     js::listen(
         &["chrome", "debugger", "onEvent"],
@@ -259,6 +263,9 @@ struct ChromeDebugger(i64);
 impl BrowserDebugger for ChromeDebugger {
     async fn connect(&self) -> Result<(), String> {
         let tab = self.0;
+        if !has_debugger() {
+            return Err(NO_DEBUGGER.into());
+        }
         let url = tab_info(tab).await?["url"].as_str().unwrap_or("").to_owned();
         if !(url.starts_with("http://") || url.starts_with("https://") || url.starts_with("file://") || url == "about:blank" || url.is_empty()) {
             return Err(format!("the browser does not allow extensions to control this page ({url})"));
@@ -299,6 +306,9 @@ impl BrowserDebugger for ChromeDebugger {
     }
 
     async fn send(&self, method: &str, params: Value) -> Result<Value, String> {
+        if !has_debugger() {
+            return Err(NO_DEBUGGER.into());
+        }
         let reply = call(
             &["chrome", "debugger"],
             "sendCommand",
@@ -523,6 +533,7 @@ async fn dispatch(r: &Request) -> Result<Value, String> {
             with(|s| s.tabs.close(id));
             Ok(json!(format!("closed tab {id}")))
         }
+        "detach" if !has_debugger() => Ok(json!("nothing to detach: this browser gives extensions no debugger")),
         "detach" => {
             let tab = target_tab(r).await?;
             browser_tab(tab)?.detach(&ChromeDebugger(tab)).await?;
@@ -535,10 +546,79 @@ async fn dispatch(r: &Request) -> Result<Value, String> {
         }
         _ => {
             let tab = target_tab(r).await?;
+            if !has_debugger() {
+                return page_only_command(r, tab).await;
+            }
             let _click_guard = if r.cmd == Click::NAME { Some(ClickGuard::acquire(tab)?) } else { None };
             page::execute(&ChromePage(tab), r).await
         }
     }
+}
+
+/// What a debugger-less browser can still do.
+const NO_DEBUGGER_HELP: &str = "Available here: status, tabs, open, navigate, back, forward, reload, tab, \
+read (page text), html, click/type/focus/select by CSS selector, wait-for, eval, screenshot (visible area), cookies.";
+
+/// Does this browser give extensions the debugger API? (Firefox does not.)
+fn has_debugger() -> bool {
+    !js::path(&["chrome", "debugger"]).is_undefined()
+}
+
+/// A tab command in a browser without a debugger: page scripts and tab APIs only.
+async fn page_only_command(r: &Request, tab: i64) -> Result<Value, String> {
+    match r.cmd.as_str() {
+        "eval" => main_world_eval(tab, &arg_str(r, "code")?).await,
+        "screenshot" => visible_screenshot(r, tab).await,
+        cmd => page::execute(&ChromePage(tab), r).await.map_err(|e| {
+            if e.contains(NO_DEBUGGER) { format!("`{cmd}` needs the debugger, and {NO_DEBUGGER}. {NO_DEBUGGER_HELP}") } else { e }
+        }),
+    }
+}
+
+/// `eval` without the debugger: run the code in the page's own world. The page's
+/// content security policy applies, as it does to the page's own scripts.
+async fn main_world_eval(tab: i64, code: &str) -> Result<Value, String> {
+    let func = with(|s| s.main_eval.clone()).ok_or("eval is unavailable: reload the Hrafn extension")?;
+    let options = to_js(&json!({
+        "target": {"tabId": tab, "frameIds": [0]},
+        "world": "MAIN",
+        "args": [code],
+    }));
+    Reflect::set(&options, &"func".into(), func.as_ref()).map_err(js::err_text)?;
+    let result = from_js(call(&["chrome", "scripting"], "executeScript", vec![options]).await?);
+    if let Some(error) = result[0]["result"]["error"].as_str() {
+        return Err(error.to_string());
+    }
+    Ok(result[0]["result"]["value"].clone())
+}
+
+/// `screenshot` without the debugger: the visible part of the tab.
+async fn visible_screenshot(r: &Request, tab: i64) -> Result<Value, String> {
+    if arg(r, "target").is_string() || arg(r, "full").as_bool().unwrap_or(false) {
+        return Err(format!(
+            "element and full-page screenshots need the debugger, and {NO_DEBUGGER}. A plain `hrafn screenshot` captures the visible area."
+        ));
+    }
+    let t = from_js(call(&["chrome", "tabs"], "update", vec![JsValue::from(tab as f64), to_js(&json!({"active": true}))]).await?);
+    // Give the browser a frame to show the tab it just switched to.
+    sleep(150).await;
+    let shot = call(&["chrome", "tabs"], "captureVisibleTab", vec![to_js(&t["windowId"]), to_js(&json!({"format": "png"}))])
+        .await
+        .map_err(|e| {
+            if e.contains("activeTab") {
+                // Firefox lets an extension capture tabs only with access to all
+                // websites, which people grant (or not) when they add it.
+                "Hrafn needs access to all websites for screenshots: open about:addons, click Hrafn, \
+                 then Permissions, and turn on \"Access your data for all websites\"."
+                    .to_string()
+            } else {
+                e
+            }
+        })?;
+    let url = shot.as_string().ok_or("the browser returned no image")?;
+    let data = url.split_once("base64,").map(|(_, d)| d.to_owned()).ok_or("the browser returned no image")?;
+    let dpr = main_world_eval(tab, "window.devicePixelRatio").await.ok().and_then(|v| v.as_f64()).unwrap_or(1.0);
+    Ok(json!({"data": data, "dpr": dpr, "origin": [0.0, 0.0]}))
 }
 
 async fn main_page_action(tab: i64, url: &str, command: &str, args: &Value) -> Result<Value, String> {

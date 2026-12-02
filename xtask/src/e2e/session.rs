@@ -61,7 +61,17 @@ impl BrowserSession {
         if let Some(mut browser) = self.browser.take() {
             // The leader stays unreaped while its process group is ours.
             // Chromium's subprocesses and the native host share this group.
-            unsafe { libc::killpg(browser.id() as libc::pid_t, libc::SIGKILL) };
+            let killed = unsafe { libc::killpg(browser.id() as libc::pid_t, libc::SIGKILL) };
+            if killed != 0 {
+                // A security profile (AppArmor signal rules) can refuse the kill.
+                // Waiting would then block forever, so leave the browser running.
+                eprintln!(
+                    "could not stop the test browser (pid {}): {}",
+                    browser.id(),
+                    std::io::Error::last_os_error()
+                );
+                return;
+            }
             let _ = browser.wait();
         }
     }
@@ -80,12 +90,18 @@ impl BrowserSession {
             }
         };
 
-        // Chromium looks up native hosts in its standard config directory
-        // independently of --user-data-dir. Give the test its own config too.
-        // Registered for Brave, Chromium and Chrome, so BRAVE_BIN can name any of them.
+        // Brave looks up native hosts in its standard config directory
+        // independently of --user-data-dir; Chromium 158 looks in the
+        // --user-data-dir instead. Give the test its own config and register
+        // the host in both, for Brave, Chromium and Chrome, so BRAVE_BIN can
+        // name any of them.
         let config = self.path().join("config");
-        for dir in ["BraveSoftware/Brave-Browser", "chromium", "google-chrome"] {
-            let registration = config.join(dir).join("NativeMessagingHosts");
+        let registrations = ["BraveSoftware/Brave-Browser", "chromium", "google-chrome"]
+            .map(|dir| config.join(dir))
+            .into_iter()
+            .chain([profile.clone()]);
+        for dir in registrations {
+            let registration = dir.join("NativeMessagingHosts");
             fs::create_dir_all(&registration)
                 .map_err(|e| format!("create test host directory: {e}"))?;
             fs::write(

@@ -430,10 +430,6 @@ async fn center(tab: i64, backend: i64) -> Result<(f64, f64), String> {
     Ok((x, y))
 }
 
-async fn mouse(tab: i64, kind: &str, x: f64, y: f64) -> Result<(), String> {
-    mouse_btn(tab, kind, x, y, "left", 1).await
-}
-
 async fn mouse_btn(tab: i64, kind: &str, x: f64, y: f64, button: &str, count: u32) -> Result<(), String> {
     cdp(tab, "Input.dispatchMouseEvent", mouse_event(kind, x, y, button, count)).await.map(|_| ())
 }
@@ -663,7 +659,7 @@ impl PageAdapter for ChromePage {
 
     async fn move_pointer_to(&self, point: &TargetPoint<'_>) -> Result<(f64, f64, String), String> {
         let (x, y, target) = resolve_point(self.0, point).await?;
-        mouse(self.0, "mouseMoved", x, y).await?;
+        mouse_btn(self.0, "mouseMoved", x, y, "left", 1).await?;
         Ok((x, y, target))
     }
 
@@ -763,7 +759,8 @@ async fn debugger_page_command(r: &Request, tab: i64) -> Result<Value, String> {
             let (x1, y1, from) = resolve_point(tab, &TargetPoint::decode(&r.args, "from", "from_at")).await?;
             let (x2, y2, to) = resolve_point(tab, &TargetPoint::decode(&r.args, "to", "to_at")).await?;
             let steps = arg(r, "steps").as_u64().unwrap_or(12).clamp(1, 200);
-            mouse(tab, "mouseMoved", x1, y1).await?;
+            // Reach the start point before pressing: no button is held yet.
+            mouse_btn(tab, "mouseMoved", x1, y1, "none", 0).await?;
             mouse_btn(tab, "mousePressed", x1, y1, "left", 1).await?;
             for i in 1..=steps {
                 let f = i as f64 / steps as f64;

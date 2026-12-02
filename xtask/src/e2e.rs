@@ -35,10 +35,23 @@ const PAGE_ONE: &str = r#"<!doctype html><html lang="en"><head><title>Hrafn test
 <script>
 console.log("hello from page");
 fetch("/api/data").then(r => r.json()).then(d => console.log("data", d.n));
+// Track the last movement onto the source before the press and finish the drag
+// on release. Keep the state synchronous so earlier clicks cannot clear it late.
+const dragSource = document.getElementById("src");
+const dragTarget = document.getElementById("dst");
 let dragging = false;
-document.getElementById("src").addEventListener("mousedown", () => { dragging = true; });
-document.getElementById("dst").addEventListener("mouseup", () => { if (dragging) document.getElementById("dst").textContent = "dropped"; });
-document.addEventListener("mouseup", () => { setTimeout(() => { dragging = false; }, 0); });
+dragSource.addEventListener("mousemove", (event) => {
+  if (!dragging) dragSource.dataset.approachButtons = event.buttons;
+});
+document.addEventListener("mousedown", (event) => {
+  dragging = event.target === dragSource && event.button === 0;
+}, true);
+document.addEventListener("mouseup", (event) => {
+  if (dragging && event.target === dragTarget && event.button === 0) {
+    dragTarget.textContent = "dropped";
+  }
+  dragging = false;
+}, true);
 </script></body></html>"#;
 
 /// Mock of ChatGPT's late-2026 page structure, as seen on the real site: messages
@@ -458,7 +471,15 @@ fn page_commands(c: &mut Ctx<'_>, site: &str, work: &Path) {
     c.check("right-click", &["rightclick", "#ctx"], |o| o.contains("right-clicked"));
     c.check("right-click worked", &["eval", "document.getElementById('ctx').textContent"], |o| o.trim() == "right");
     c.check("drag", &["drag", "#src", "#dst"], |o| o.contains("dragged"));
-    c.check("drag worked", &["eval", "document.getElementById('dst').textContent"], |o| o.trim() == "dropped");
+    c.check(
+        "drag worked",
+        &["eval", r#"(() => {
+            const result = document.getElementById('dst').textContent;
+            const {approachButtons} = document.getElementById('src').dataset;
+            return `${result}; buttons before press=${approachButtons ?? 'no mousemove'}`;
+        })()"#],
+        |o| o.trim() == "dropped; buttons before press=0",
+    );
     c.check("click --at coordinates", &["eval", "(() => { const r = document.getElementById('go').getBoundingClientRect(); document.getElementById('out').textContent = 'reset'; return Math.round(r.x + r.width / 2) + ',' + Math.round(r.y + r.height / 2); })()"], |_| true);
     let (_, at, _) = c.h(&["eval", "(() => { const r = document.getElementById('go').getBoundingClientRect(); return Math.round(r.x + r.width / 2) + ',' + Math.round(r.y + r.height / 2); })()"]);
     c.check("click at X,Y", &["click", "--at", at.trim()], |o| o.contains("clicked"));

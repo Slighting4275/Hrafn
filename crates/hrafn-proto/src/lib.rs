@@ -8,6 +8,8 @@ use serde_json::Value;
 
 pub mod browsers;
 pub mod command;
+#[cfg(any(unix, windows))]
+pub mod install;
 
 /// Random-input test helpers (public so every crate's tests can use them).
 #[doc(hidden)]

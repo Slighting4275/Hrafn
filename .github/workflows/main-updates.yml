@@ -1,0 +1,189 @@
+name: Hrafn main updates
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: 1.99.0
+  CARGO_TERM_COLOR: never
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    env:
+      HRAFN_BUILD_NUMBER: ${{ github.run_number }}
+      HRAFN_BUILD_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Test and install pinned build tools
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustup target add wasm32-unknown-unknown x86_64-pc-windows-gnu
+          cargo test --locked --workspace
+
+          mkdir -p "$RUNNER_TEMP/hrafn-tools"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz \
+            -o "$RUNNER_TEMP/hrafn-zig.tar.xz"
+          printf '%s  %s\n' '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a' \
+            "$RUNNER_TEMP/hrafn-zig.tar.xz" | sha256sum -c -
+          tar -xf "$RUNNER_TEMP/hrafn-zig.tar.xz" -C "$RUNNER_TEMP/hrafn-tools" --strip-components 1
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz \
+            -o "$RUNNER_TEMP/hrafn-wasm-bindgen.tar.gz"
+          printf '%s  %s\n' '9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f' \
+            "$RUNNER_TEMP/hrafn-wasm-bindgen.tar.gz" | sha256sum -c -
+          tar -xf "$RUNNER_TEMP/hrafn-wasm-bindgen.tar.gz" -C "$RUNNER_TEMP/hrafn-tools" --strip-components 1
+          echo "$RUNNER_TEMP/hrafn-tools" >> "$GITHUB_PATH"
+      - name: Build and checksum both update packages
+        run: |
+          cargo xtask update-packages
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, zipfile
+
+          target = pathlib.Path("target")
+          manifest = {
+              "schema": 1,
+              "build": int(os.environ["HRAFN_BUILD_NUMBER"]),
+              "commit": os.environ["HRAFN_BUILD_COMMIT"],
+          }
+          for platform, asset in (
+              ("linux_x64", "hrafn-linux-x64.zip"),
+              ("windows_x64", "hrafn-windows.zip"),
+          ):
+              path = target / asset
+              with zipfile.ZipFile(path) as package:
+                  if bad := package.testzip():
+                      raise RuntimeError(f"{asset}: damaged entry {bad}")
+              data = path.read_bytes()
+              if not 0 < len(data) <= 32 * 1024 * 1024:
+                  raise RuntimeError(f"{asset}: package exceeds the updater size limit")
+              manifest[platform] = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+          (target / "hrafn-update.json").write_text(json.dumps(manifest) + "\n")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hrafn-update-packages
+          path: |
+            target/hrafn-update.json
+            target/hrafn-linux-x64.zip
+            target/hrafn-windows.zip
+          if-no-files-found: error
+
+  windows:
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: hrafn-update-packages
+          path: ${{ runner.temp }}\hrafn-assets
+      - name: Test Windows updater and scheduler registration
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p hrafn --lib update::
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $assets = Join-Path $env:RUNNER_TEMP 'hrafn-assets'
+          Expand-Archive (Join-Path $assets 'hrafn-windows.zip') $assets
+          & (Join-Path $assets 'hrafn\hrafn.exe') setup --install-only
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cli = Join-Path $env:LOCALAPPDATA 'Programs\hrafn\hrafn.exe'
+          & $cli update status
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $cli update enable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          try {
+            $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $task = Get-ScheduledTask -TaskName "Hrafn Update $sid" -ErrorAction Stop
+            if ($task.Principal.UserId -notin @($sid, $env:USERNAME, [Security.Principal.WindowsIdentity]::GetCurrent().Name)) {
+              throw 'Scheduled task is running as the wrong user'
+            }
+            if ($task.Principal.RunLevel -ne 'Limited') {
+              throw 'Scheduled task was registered with elevated privileges'
+            }
+
+            # Exercise the real scheduled worker without requiring a public feed.
+            $state = Join-Path $env:LOCALAPPDATA 'Programs\hrafn\updates'
+            $page = Join-Path $env:LOCALAPPDATA 'Programs\hrafn\extension\page.js'
+            $expected = (Get-FileHash $page -Algorithm SHA256).Hash
+            [IO.File]::AppendAllText($page, "`r`n// Previous build")
+            $pending = Get-Content (Join-Path $assets 'hrafn-update.json') -Raw | ConvertFrom-Json
+            $pending.build = [long]$pending.build + 1
+            Copy-Item (Join-Path $assets 'hrafn-windows.zip') (Join-Path $state 'pending.zip')
+            $pending | ConvertTo-Json | Set-Content (Join-Path $state 'pending.json') -Encoding utf8NoBOM
+            Start-ScheduledTask -InputObject $task -ErrorAction Stop
+            $installed = Join-Path $state 'installed.json'
+            $deadline = (Get-Date).AddSeconds(45)
+            do {
+              Start-Sleep -Milliseconds 500
+              $running = (Get-ScheduledTask -TaskName $task.TaskName).State -in @('Queued', 'Running')
+            } while (($running -or !(Test-Path $installed)) -and (Get-Date) -lt $deadline)
+            if (!(Test-Path $installed) -or (Get-FileHash $page -Algorithm SHA256).Hash -ne $expected) {
+              Get-Content (Join-Path $state 'last-result') -ErrorAction SilentlyContinue
+              Get-ScheduledTaskInfo -TaskName $task.TaskName
+              throw 'The scheduled task did not install the staged update'
+            }
+          } finally {
+            & $cli update disable
+            if ($LASTEXITCODE -ne 0) { throw 'Could not remove the scheduled task' }
+          }
+
+  publish:
+    needs: [build, windows]
+    if: github.event_name == 'push' && github.repository == 'Slighting4275/Hrafn' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: hrafn-main-update-publisher
+      queue: max
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: hrafn-update-packages
+      - name: Publish the complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # Serialise promotion so a slower older build cannot move Latest backward.
+          latest=true
+          response="$RUNNER_TEMP/hrafn-latest"
+          if gh api --include "repos/$GH_REPO/releases/latest" > "$response"; then
+            current=$(sed '1,/^[[:space:]]*$/d' "$response" | jq -r '.tag_name')
+            if [[ "$current" =~ ^main-([0-9]+)-[0-9a-f]{40}$ ]] && (( BASH_REMATCH[1] > GITHUB_RUN_NUMBER )); then
+              latest=false
+            fi
+          elif [[ $(awk 'NR == 1 { print $2 }' "$response") != 404 ]]; then
+            exit 1
+          fi
+
+          assets=(hrafn-update.json hrafn-linux-x64.zip hrafn-windows.zip)
+          tag="main-$GITHUB_RUN_NUMBER-$GITHUB_SHA"
+          if draft=$(gh release view "$tag" --json isDraft --jq '.isDraft' 2>/dev/null); then
+            if [[ "$draft" == false ]]; then
+              echo "$tag is already published"
+              exit 0
+            fi
+            gh release upload "$tag" --clobber "${assets[@]}"
+            gh release edit "$tag" --draft=false --latest="$latest"
+          else
+            gh release create "$tag" "${assets[@]}" --target "$GITHUB_SHA" --latest="$latest" \
+              --title "Hrafn main build $GITHUB_RUN_NUMBER" --notes "Built from commit $GITHUB_SHA."
+          fi

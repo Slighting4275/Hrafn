@@ -4,7 +4,11 @@
 
 mod bench;
 mod interrupt;
+mod process;
 mod session;
+#[cfg(unix)]
+#[path = "e2e_firefox.rs"]
+pub(crate) mod firefox;
 
 use self::interrupt::Interrupt;
 
@@ -35,6 +39,10 @@ const PAGE_ONE: &str = r#"<!doctype html><html lang="en"><head><title>Hrafn test
 <script>
 console.log("hello from page");
 fetch("/api/data").then(r => r.json()).then(d => console.log("data", d.n));
+const rightClickTarget = document.getElementById("ctx");
+rightClickTarget.addEventListener("mousemove", (event) => {
+  rightClickTarget.dataset.approachButtons = event.buttons;
+});
 // Track the last movement onto the source before the press and finish the drag
 // on release. Keep the state synchronous so earlier clicks cannot clear it late.
 const dragSource = document.getElementById("src");
@@ -330,27 +338,18 @@ fn run_with_fixture(
             return 2;
         }
     };
+    #[cfg(unix)]
     crate::compile();
-    // Sandboxed runs use the installed host. Direct runs copy each freshly
-    // built artifact into the private work directory.
-    let (brave, program) = if unsandboxed {
-        let b = std::env::var("BRAVE_BIN").unwrap_or_else(|_| "/opt/brave-bin/brave".into());
-        (b, None)
-    } else {
-        if !crate::system_host_current() {
-            eprintln!(
-                "The sandboxed test needs the current host installed at {}.\nRun:\n\n    {}\n\nor use `cargo xtask e2e --unsandboxed`.",
-                crate::SYSTEM_HOST,
-                crate::sudo_install_command()
-            );
+    let (brave, program, base) = match fixture_config(unsandboxed) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("{error}");
             return 2;
         }
-        (std::env::var("BRAVE_BIN").unwrap_or_else(|_| "brave".into()), Some(PathBuf::from(crate::SYSTEM_HOST)))
     };
-    eprintln!("browser: {brave} ({})", if unsandboxed { "unsandboxed" } else { "sandboxed like your Brave" });
+    eprintln!("browser: {brave} (headless throwaway profile)");
     Interrupt::run(|interrupt| {
         let site = serve();
-        let base = crate::home().join(".config/BraveSoftware");
         let mut session = match BrowserSession::start(&base, &brave, program.as_deref(), Duration::from_secs(30), interrupt) {
             Ok(session) => session,
             Err(error) => {
@@ -370,8 +369,42 @@ fn run_with_fixture(
             }
         }
         let mut c = Ctx { cli: session.cli(), sock: session.socket(), failures: Vec::new(), interrupt };
-        run(&mut c, &site.url, &mut session)
+        let result = run(&mut c, &site.url, &mut session);
+        if let Err(error) = session.stop() {
+            eprintln!("{error}");
+            return 1;
+        }
+        result
     })
+}
+
+#[cfg(unix)]
+fn fixture_config(unsandboxed: bool) -> Result<(String, Option<PathBuf>, PathBuf), String> {
+    // Sandboxed runs use the installed host. Direct runs copy each freshly
+    // built artifact into the private work directory.
+    let (brave, program) = if unsandboxed {
+        let b = std::env::var("BRAVE_BIN").unwrap_or_else(|_| "/opt/brave-bin/brave".into());
+        (b, None)
+    } else {
+        if !crate::system_host_current() {
+            return Err(format!(
+                "The sandboxed test needs the current host installed at {}.\nRun:\n\n    {}\n\nor use `cargo xtask e2e --unsandboxed`.",
+                crate::SYSTEM_HOST,
+                crate::sudo_install_command()
+            ));
+        }
+        (std::env::var("BRAVE_BIN").unwrap_or_else(|_| "brave".into()), Some(PathBuf::from(crate::SYSTEM_HOST)))
+    };
+    Ok((brave, program, crate::home().join(".config/BraveSoftware")))
+}
+
+#[cfg(windows)]
+fn fixture_config(_: bool) -> Result<(String, Option<PathBuf>, PathBuf), String> {
+    let package = std::env::var_os("HRAFN_TEST_PACKAGE").map(PathBuf::from)
+        .ok_or("Set HRAFN_TEST_PACKAGE to the extracted Windows release package")?;
+    let brave = std::env::var("BRAVE_BIN")
+        .map_err(|_| "Set BRAVE_BIN to the full path to the test browser executable")?;
+    Ok((brave, Some(package), std::env::temp_dir()))
 }
 
 pub fn run(unsandboxed: bool) -> i32 {
@@ -389,7 +422,10 @@ fn run_suite(c: &mut Ctx<'_>, site: &str, session: &mut BrowserSession) -> i32 {
     extension_frame_commands(c, site, session.path());
     site_adapters(c, site, session.path());
 
-    session.stop();
+    if let Err(error) = session.stop() {
+        eprintln!("{error}");
+        return 1;
+    }
     // Give the host a moment to notice the browser is gone and remove its socket.
     std::thread::sleep(Duration::from_millis(500));
     let (ok, _, err) = c.h(&["status"]);
@@ -469,7 +505,11 @@ fn page_commands(c: &mut Ctx<'_>, site: &str, work: &Path) {
     c.check("double-click", &["dblclick", "#dbl"], |o| o.contains("double-clicked"));
     c.check("double-click worked", &["eval", "document.getElementById('dbl').textContent"], |o| o.trim() == "double");
     c.check("right-click", &["rightclick", "#ctx"], |o| o.contains("right-clicked"));
-    c.check("right-click worked", &["eval", "document.getElementById('ctx').textContent"], |o| o.trim() == "right");
+    c.check(
+        "right-click worked after an unpressed move",
+        &["eval", "(() => { const target = document.getElementById('ctx'); return target.textContent + ':' + target.dataset.approachButtons; })()"],
+        |o| o.trim() == "right:0",
+    );
     c.check("drag", &["drag", "#src", "#dst"], |o| o.contains("dragged"));
     c.check(
         "drag worked",

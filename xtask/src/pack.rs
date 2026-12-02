@@ -2,6 +2,7 @@
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 
 /// Write `files` (archive name, contents) as a zip without compression. Plenty
@@ -116,6 +117,7 @@ pub fn xpi_path(firefox_dist: &Path) -> PathBuf {
 }
 
 /// Shell wrappers that make zig a Windows C compiler, linker and dlltool for cargo.
+#[cfg(unix)]
 fn zig_wrappers(dir: &Path) -> PathBuf {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -138,9 +140,11 @@ fn zig_wrappers(dir: &Path) -> PathBuf {
     cc
 }
 
+#[cfg(unix)]
 pub const WINDOWS_TARGET: &str = "x86_64-pc-windows-gnu";
 
 /// Point a cargo command at zig for the Windows target.
+#[cfg(unix)]
 pub fn windows_cross_env(cmd: &mut Command, root: &Path) {
     let dir = root.join("target/zig-windows");
     let cc = zig_wrappers(&dir);
@@ -155,11 +159,12 @@ pub fn windows_cross_env(cmd: &mut Command, root: &Path) {
 }
 
 /// What Windows users read first.
+#[cfg(unix)]
 const WINDOWS_README: &str = "Hrafn for Windows
 =================
 
 Hrafn lets the `hrafn` command drive your web browser: Brave, Chrome, Chromium,
-Edge, Vivaldi, Opera, Firefox or LibreWolf. Everything stays on your computer.
+Edge, Vivaldi, Opera, Firefox or LibreWolf. Browser data stays on your computer.
 
 To install, double-click setup.cmd (no administrator rights needed). It:
 
@@ -172,10 +177,13 @@ For another browser later, open a new terminal and run:  hrafn setup edge
 (or brave, chrome, chromium, vivaldi, opera, firefox, librewolf).
 
 To check the install at any time:  hrafn doctor
+To install without opening a browser:  hrafn setup --install-only
+To enable updates from successful main builds:  hrafn update enable
 ";
 
 /// The Windows release: a folder with both programs, both extension builds and a
 /// double-click installer, zipped beside it.
+#[cfg(unix)]
 pub fn windows_release(root: &Path, chromium_dist: &Path, firefox_dist: &Path) -> PathBuf {
     let release = root.join(format!("target/{WINDOWS_TARGET}/release"));
     let out = root.join("target/hrafn-windows");
@@ -199,6 +207,22 @@ pub fn windows_release(root: &Path, chromium_dist: &Path, firefox_dist: &Path) -
     zip
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn linux_release(root: &Path, chromium_dist: &Path, firefox_dist: &Path) -> io::Result<()> {
+    let mut files = vec![
+        ("hrafn/hrafn".into(), std::fs::read(crate::cli_binary())?),
+        ("hrafn/hrafn-host".into(), std::fs::read(crate::host_binary())?),
+        ("hrafn/hrafn.xpi".into(), std::fs::read(xpi_path(firefox_dist))?),
+    ];
+    files.extend(read_tree(chromium_dist, "hrafn/extension/")?);
+    files.extend(read_tree(firefox_dist, "hrafn/extension-firefox/")?);
+    let zip = root.join("target/hrafn-linux-x64.zip");
+    write_zip(&zip, &files)?;
+    eprintln!("Linux update ZIP: {}", zip.display());
+    Ok(())
+}
+
+#[cfg(unix)]
 fn copy_tree(src: &Path, dst: &Path) {
     std::fs::create_dir_all(dst).unwrap();
     for entry in std::fs::read_dir(src).unwrap() {

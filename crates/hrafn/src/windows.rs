@@ -7,7 +7,7 @@
 
 use std::ffi::{OsStr, c_void};
 use std::fs::File;
-use std::io;
+use std::io::{self, Read, Write};
 use std::mem::ManuallyDrop;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
@@ -15,22 +15,27 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+    GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{GetLengthSid, GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser};
-use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, ReadFile,
+    SECURITY_IDENTIFICATION, WriteFile,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeServerProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
+    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    CreateEventW, GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 
@@ -78,6 +83,10 @@ fn process_user(process: HANDLE) -> io::Result<Vec<u8>> {
 
 fn current_user() -> io::Result<Vec<u8>> {
     process_user(unsafe { GetCurrentProcess() })
+}
+
+pub(crate) fn current_user_sid() -> io::Result<String> {
+    sid_string(&current_user()?)
 }
 
 /// "S-1-5-21-..." for SID bytes.
@@ -179,24 +188,41 @@ impl PipeServer {
     }
 }
 
-/// Open the host's pipe, and refuse it unless the host runs as this user.
-pub fn connect_pipe(endpoint: &Path) -> io::Result<File> {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let pipe = loop {
-        let opened = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            // The host may identify us, never act as us.
-            .security_qos_flags(SECURITY_IDENTIFICATION)
-            .open(endpoint);
-        match opened {
-            Ok(f) => break f,
-            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) && Instant::now() < deadline => {
-                unsafe { WaitNamedPipeW(wide(endpoint.as_os_str()).as_ptr(), 500) };
+/// Share one retry budget across endpoints so a busy browser cannot delay a ready one.
+pub fn connect_pipes(endpoints: &[impl AsRef<Path>], wait: Duration) -> io::Result<PipeClient> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let mut error = io::Error::from(io::ErrorKind::NotFound);
+        let mut busy = false;
+        for endpoint in endpoints {
+            match connect_pipe(endpoint.as_ref()) {
+                Ok(client) => return Ok(client),
+                Err(next) => {
+                    busy |= next.raw_os_error() == Some(ERROR_PIPE_BUSY as i32);
+                    error = next;
+                }
             }
-            Err(e) => return Err(e),
         }
-    };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !busy || remaining.is_zero() {
+            return Err(error);
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        if Instant::now() >= deadline {
+            return Err(error);
+        }
+    }
+}
+
+/// Open the host's pipe, and refuse it unless the host runs as this user.
+fn connect_pipe(endpoint: &Path) -> io::Result<PipeClient> {
+    let pipe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_OVERLAPPED)
+        // The host may identify us, never act as us.
+        .security_qos_flags(SECURITY_IDENTIFICATION)
+        .open(endpoint)?;
     let mut pid = 0u32;
     if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0 {
         return Err(io::Error::last_os_error());
@@ -208,7 +234,87 @@ pub fn connect_pipe(endpoint: &Path) -> io::Result<File> {
     if process_user(server.0)? != current_user()? {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the Hrafn pipe is served by another user"));
     }
-    Ok(pipe)
+    let event = Handle(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) });
+    if event.0.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(PipeClient { pipe, event: event.into_file(), deadline: None })
+}
+
+pub struct PipeClient {
+    pipe: File,
+    event: File,
+    deadline: Option<Instant>,
+}
+
+impl PipeClient {
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.deadline = Some(Instant::now() + timeout);
+    }
+
+    fn transfer(
+        &mut self,
+        start: impl FnOnce(HANDLE, &mut u32, &mut OVERLAPPED) -> i32,
+    ) -> io::Result<usize> {
+        let timeout = match self.deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                remaining.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32
+            }
+            None => u32::MAX,
+        };
+        let pipe = self.pipe.as_raw_handle();
+        let mut operation = OVERLAPPED { hEvent: self.event.as_raw_handle(), ..Default::default() };
+        let mut transferred = 0;
+        if start(pipe, &mut transferred, &mut operation) != 0 {
+            return Ok(transferred as usize);
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+            return Err(error);
+        }
+        if unsafe { GetOverlappedResultEx(pipe, &operation, &mut transferred, timeout, 0) } != 0 {
+            return Ok(transferred as usize);
+        }
+        let error = io::Error::last_os_error();
+        // Keep the buffer and OVERLAPPED alive until the kernel has finished with them.
+        unsafe {
+            CancelIoEx(pipe, &operation);
+            GetOverlappedResult(pipe, &operation, &mut transferred, 1);
+        }
+        if error.raw_os_error() == Some(WAIT_TIMEOUT as i32) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Err(error)
+    }
+}
+
+impl Read for PipeClient {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let length = buffer.len().min(u32::MAX as usize) as u32;
+        match self.transfer(|pipe, transferred, operation| unsafe {
+            ReadFile(pipe, buffer.as_mut_ptr(), length, transferred, operation)
+        }) {
+            Err(error) if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => Ok(0),
+            result => result,
+        }
+    }
+}
+
+impl Write for PipeClient {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let length = buffer.len().min(u32::MAX as usize) as u32;
+        self.transfer(|pipe, transferred, operation| unsafe {
+            WriteFile(pipe, buffer.as_ptr(), length, transferred, operation)
+        })
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Program paths of up to `levels` parent processes, nearest first.
@@ -248,4 +354,64 @@ fn program_path(pid: u32) -> Option<String> {
         return None;
     }
     Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn endpoint(label: &str) -> PathBuf {
+        PathBuf::from(format!(r"\\.\pipe\hrafn-test-{}-{label}", std::process::id()))
+    }
+
+    #[test]
+    fn a_busy_pipe_does_not_delay_a_ready_browser() {
+        let busy = endpoint("busy");
+        let ready = endpoint("ready");
+        let _busy_server = PipeServer::bind(&busy).unwrap();
+        let _busy_client = connect_pipe(&busy).unwrap();
+        let mut ready_server = PipeServer::bind(&ready).unwrap();
+
+        let started = Instant::now();
+        let mut client = connect_pipes(&[busy, ready], Duration::from_secs(2)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let mut server = ready_server.accept().unwrap();
+        server.write_all(b"ready").unwrap();
+        let mut reply = [0; 5];
+        client.set_timeout(Duration::from_secs(1));
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"ready");
+    }
+
+    #[test]
+    fn pipe_read_timeout_cancels_the_pending_operation() {
+        let path = endpoint("read-timeout");
+        let mut listener = PipeServer::bind(&path).unwrap();
+        let mut client = connect_pipe(&path).unwrap();
+        let mut server = listener.accept().unwrap();
+        let mut reply = [0; 1];
+
+        client.set_timeout(Duration::from_millis(80));
+        assert_eq!(client.read(&mut reply).unwrap_err().kind(), io::ErrorKind::TimedOut);
+
+        server.write_all(b"x").unwrap();
+        client.set_timeout(Duration::from_secs(1));
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"x");
+    }
+
+    #[test]
+    fn pipe_write_times_out_when_the_host_stops_reading() {
+        let path = endpoint("write-timeout");
+        let mut listener = PipeServer::bind(&path).unwrap();
+        let mut client = connect_pipe(&path).unwrap();
+        let _server = listener.accept().unwrap();
+
+        client.set_timeout(Duration::from_millis(80));
+        assert_eq!(
+            client.write_all(&vec![0; 4 * 1024 * 1024]).unwrap_err().kind(),
+            io::ErrorKind::TimedOut,
+        );
+    }
 }

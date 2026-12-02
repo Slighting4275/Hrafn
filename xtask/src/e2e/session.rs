@@ -1,17 +1,18 @@
 //! Owns the browser, its profile, and the native-host registration of one E2E run.
 
 use super::interrupt::Interrupt;
+use super::process::BrowserProcess;
 use std::fs::{self, DirBuilder, File};
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 pub(super) struct BrowserSession {
-    browser: Option<Child>,
+    browser: Option<BrowserProcess>,
     work: WorkDir,
 }
 
@@ -32,7 +33,7 @@ impl BrowserSession {
         base: &Path,
         timeout: Duration,
         interrupt: &Interrupt,
-        launch: impl FnOnce(&Self) -> Result<Child, String>,
+        launch: impl FnOnce(&Self) -> Result<BrowserProcess, String>,
     ) -> Result<Self, String> {
         interrupt.checkpoint();
         let mut session = Self {
@@ -45,41 +46,85 @@ impl BrowserSession {
         Ok(session)
     }
 
+    #[cfg(unix)]
+    pub(super) fn spawn_in(work: WorkDir, command: &mut Command) -> io::Result<Self> {
+        let browser = BrowserProcess::spawn(command)?;
+        Ok(Self { browser: Some(browser), work })
+    }
+
+    pub(super) fn keep_profile(&mut self) {
+        self.work.keep = true;
+    }
+
     pub(super) fn path(&self) -> &Path {
-        &self.work.0
+        &self.work.path
     }
 
     pub(super) fn socket(&self) -> PathBuf {
-        self.path().join("hrafn.sock")
+        #[cfg(unix)]
+        return self.path().join("hrafn.sock");
+        #[cfg(windows)]
+        return PathBuf::from(format!(r"\\.\pipe\{}", self.path().file_name().unwrap().to_string_lossy()));
     }
 
     pub(super) fn cli(&self) -> PathBuf {
-        self.path().join("hrafn")
+        self.path().join(format!("hrafn{}", std::env::consts::EXE_SUFFIX))
     }
 
-    pub(super) fn stop(&mut self) {
-        if let Some(mut browser) = self.browser.take() {
-            // The leader stays unreaped while its process group is ours.
-            // Chromium's subprocesses and the native host share this group.
-            let killed = unsafe { libc::killpg(browser.id() as libc::pid_t, libc::SIGKILL) };
-            if killed != 0 {
-                // A security profile (AppArmor signal rules) can refuse the kill.
-                // Waiting would then block forever, so leave the browser running.
-                eprintln!(
-                    "could not stop the test browser (pid {}): {}",
-                    browser.id(),
-                    std::io::Error::last_os_error()
-                );
-                return;
+    pub(super) fn stop(&mut self) -> io::Result<()> {
+        if let Some(browser) = self.browser.take() {
+            let pid = browser.id();
+            if let Err(error) = browser.stop() {
+                self.keep_profile();
+                return Err(io::Error::new(error.kind(), format!(
+                    "could not stop the test browser (pid {pid}): {error}. Profile kept at {}",
+                    self.path().display(),
+                )));
             }
-            let _ = browser.wait();
         }
+        Ok(())
     }
 
-    fn launch(&self, brave: &str, host: Option<&Path>) -> Result<Child, String> {
+    fn launch(&self, brave: &str, host: Option<&Path>) -> Result<BrowserProcess, String> {
         let profile = self.path().join("profile");
         fs::create_dir(&profile).map_err(|e| format!("create test profile: {e}"))?;
 
+        let ext = self.path().join("ext");
+        #[cfg(unix)]
+        self.install_fixture(host, &profile, &ext)?;
+        #[cfg(windows)]
+        self.install_fixture(host, &ext)?;
+        let fixture = self.path().join("extension-frame-fixture");
+        super::extension_frame_fixture(&fixture);
+        let extensions = format!("{},{}", ext.display(), fixture.display());
+        let log = File::create(self.path().join("brave.log"))
+            .map_err(|e| format!("create browser log: {e}"))?;
+
+        let mut command = Command::new(brave);
+        command.arg(format!("--user-data-dir={}", profile.display()))
+            .arg(format!("--load-extension={extensions}"))
+            .arg(format!("--disable-extensions-except={extensions}"))
+            .args([
+                "--headless=new",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-features=DisableLoadExtensionCommandLineSwitch",
+                "--window-size=1280,900",
+                "about:blank",
+            ])
+            .env("HRAFN_SOCKET", self.socket())
+            .stdout(Stdio::null())
+            .stderr(log);
+        #[cfg(unix)]
+        command.env("CHROME_CONFIG_HOME", self.path().join("config"))
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY");
+        BrowserProcess::spawn(&mut command)
+            .map_err(|e| format!("start Brave at {brave} (set BRAVE_BIN if needed): {e}"))
+    }
+
+    #[cfg(unix)]
+    fn install_fixture(&self, host: Option<&Path>, profile: &Path, ext: &Path) -> Result<(), String> {
         crate::install_program(&crate::cli_binary(), &self.cli());
         let local_host = self.path().join("hrafn-host");
         let host = match host {
@@ -99,7 +144,7 @@ impl BrowserSession {
         let registrations = ["BraveSoftware/Brave-Browser", "chromium", "google-chrome"]
             .map(|dir| config.join(dir))
             .into_iter()
-            .chain([profile.clone()]);
+            .chain([profile.to_path_buf()]);
         for dir in registrations {
             let registration = dir.join("NativeMessagingHosts");
             fs::create_dir_all(&registration)
@@ -111,47 +156,45 @@ impl BrowserSession {
             .map_err(|e| format!("register test host: {e}"))?;
         }
 
-        let ext = self.path().join("ext");
-        crate::package_extension(&ext);
-        let fixture = self.path().join("extension-frame-fixture");
-        super::extension_frame_fixture(&fixture);
-        let extensions = format!("{},{}", ext.display(), fixture.display());
-        let log = File::create(self.path().join("brave.log"))
-            .map_err(|e| format!("create browser log: {e}"))?;
-
-        Command::new(brave)
-            .arg(format!("--user-data-dir={}", profile.display()))
-            .arg(format!("--load-extension={extensions}"))
-            .arg(format!("--disable-extensions-except={extensions}"))
-            .args([
-                "--headless=new",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-features=DisableLoadExtensionCommandLineSwitch",
-                "--window-size=1280,900",
-                "about:blank",
-            ])
-            .env("CHROME_CONFIG_HOME", &config)
-            .env("HRAFN_SOCKET", self.socket())
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
-            .process_group(0)
-            .stdout(Stdio::null())
-            .stderr(log)
-            .spawn()
-            .map_err(|e| format!("start Brave at {brave} (set BRAVE_BIN if needed): {e}"))
+        crate::package_extension(ext);
+        Ok(())
     }
 
-    fn wait_for_host(&self, timeout: Duration, interrupt: &Interrupt) -> Result<(), String> {
+    #[cfg(windows)]
+    fn install_fixture(&self, package: Option<&Path>, ext: &Path) -> Result<(), String> {
+        let package = package.expect("Windows test takes a Windows release package");
+        let installed = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .ok_or("LOCALAPPDATA is not set")?
+            .join("Programs/hrafn");
+        for name in ["hrafn.exe", "hrafn-host.exe"] {
+            let expected = fs::read(package.join(name)).map_err(|error| format!("read {name} from test package: {error}"))?;
+            if !fs::read(installed.join(name)).is_ok_and(|contents| contents == expected) {
+                return Err(format!("Install this build in the Windows test account with {} setup --install-only",
+                    package.join("hrafn.exe").display()));
+            }
+        }
+        fs::copy(package.join("hrafn.exe"), self.cli()).map_err(|error| error.to_string())?;
+        crate::copy_extension(&package.join("extension"), ext).map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    fn wait_for_host(&mut self, timeout: Duration, interrupt: &Interrupt) -> Result<(), String> {
         let started = Instant::now();
         let socket = self.socket();
-        let browser = self.browser.as_ref().expect("browser launched");
-        while !socket.exists() {
+        let browser = self.browser.as_mut().expect("browser launched");
+        while !endpoint_ready(&socket) {
             interrupt.checkpoint();
             let exited =
-                exited_without_reaping(browser).map_err(|e| format!("check test browser: {e}"))?;
+                browser.exited().map_err(|e| format!("check test browser: {e}"))?;
             if exited || started.elapsed() >= timeout {
+                #[cfg(unix)]
                 let host_log = fs::read_to_string(socket.with_extension("log")).unwrap_or_default();
+                #[cfg(windows)]
+                let host_log = std::env::var_os("LOCALAPPDATA").and_then(|app_data| {
+                    let log = format!("{}.log", socket.file_name()?.to_string_lossy());
+                    fs::read_to_string(PathBuf::from(app_data).join("Programs/hrafn/logs").join(log)).ok()
+                }).unwrap_or_default();
                 let browser_log =
                     fs::read_to_string(self.path().join("brave.log")).unwrap_or_default();
                 let mut tail: Vec<_> = browser_log.lines().rev().take(30).collect();
@@ -174,45 +217,48 @@ impl BrowserSession {
     }
 }
 
-fn exited_without_reaping(browser: &Child) -> io::Result<bool> {
-    // waitid writes the status to this buffer. WNOWAIT reserves the group ID
-    // until BrowserSession stops the group and reaps its leader.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let status = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            browser.id(),
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    if status == -1 {
-        let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::Interrupted {
-            return Ok(false);
-        }
-        return Err(error);
-    }
-    Ok(unsafe { info.si_pid() } != 0)
+#[cfg(unix)]
+fn endpoint_ready(endpoint: &Path) -> bool {
+    endpoint.exists()
+}
+
+#[cfg(windows)]
+fn endpoint_ready(endpoint: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+    let name: Vec<_> = endpoint.as_os_str().encode_wide().chain(Some(0)).collect();
+    (unsafe { WaitNamedPipeW(name.as_ptr(), 1) }) != 0
 }
 
 impl Drop for BrowserSession {
     fn drop(&mut self) {
-        self.stop();
+        if let Err(error) = self.stop() {
+            eprintln!("{error}");
+        }
     }
 }
 
-struct WorkDir(PathBuf);
+pub(super) struct WorkDir {
+    path: PathBuf,
+    keep: bool,
+}
 
 impl WorkDir {
-    fn create(base: &Path) -> io::Result<Self> {
+    #[cfg(unix)]
+    pub(super) fn path(&self) -> &Path { &self.path }
+
+    pub(super) fn create(base: &Path) -> io::Result<Self> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         fs::create_dir_all(base)?;
         loop {
             let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = base.join(format!("hrafn-e2e-{}-{sequence}", std::process::id()));
-            match DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => return Ok(Self(path)),
+            #[cfg(unix)]
+            let result = DirBuilder::new().mode(0o700).create(&path);
+            #[cfg(windows)]
+            let result = DirBuilder::new().create(&path);
+            match result {
+                Ok(()) => return Ok(Self { path, keep: false }),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
             }
@@ -222,24 +268,26 @@ impl WorkDir {
 
 impl Drop for WorkDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if !self.keep {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
     #[test]
     fn timeout_cleans_up_the_browser_and_its_private_registration() {
         let outer = WorkDir::create(&std::env::temp_dir()).unwrap();
-        let preserved = outer.0.join("other-registration.json");
+        let preserved = outer.path.join("other-registration.json");
         fs::write(&preserved, b"keep this registration").unwrap();
         let mut work = PathBuf::new();
         let mut pid = 0;
 
         let result = BrowserSession::start_with(
-            &outer.0,
+            &outer.path,
             Duration::ZERO,
             &Interrupt::default(),
             |session| {
@@ -252,11 +300,7 @@ mod tests {
                     b"test registration",
                 )
                 .unwrap();
-                let child = Command::new("sleep")
-                    .arg("60")
-                    .process_group(0)
-                    .spawn()
-                    .unwrap();
+                let child = BrowserProcess::spawn(Command::new("sleep").arg("60")).unwrap();
                 pid = child.id();
                 Ok(child)
             },
@@ -280,17 +324,14 @@ mod tests {
                         session.path().as_os_str().as_encoded_bytes(),
                     )
                     .unwrap();
-                    let browser = Command::new("sh")
+                    let browser = BrowserProcess::spawn(Command::new("sh")
                         .args([
                             "-c",
                             "sleep 60 & printf '%s' \"$!\" > \"$1\"; : > \"$2\"; wait",
                             "fixture-browser",
                         ])
                         .arg(base.join("browser-descendant"))
-                        .arg(session.socket())
-                        .process_group(0)
-                        .spawn()
-                        .unwrap();
+                        .arg(session.socket())).unwrap();
                     fs::write(base.join("browser-pid"), browser.id().to_string()).unwrap();
                     Ok(browser)
                 })
@@ -315,12 +356,12 @@ mod tests {
     fn sigint_and_sigterm_stop_the_owned_browser_and_remove_its_profile() {
         for signal in [libc::SIGINT, libc::SIGTERM] {
             let outer = WorkDir::create(&std::env::temp_dir()).unwrap();
-            let outside = outer.0.join("unrelated-file");
+            let outside = outer.path.join("unrelated-file");
             fs::write(&outside, b"keep this").unwrap();
 
             let mut runner = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "e2e::session::tests::cancellation_fixture"])
-                .env("HRAFN_CANCEL_TEST_DIR", &outer.0)
+                .env("HRAFN_CANCEL_TEST_DIR", &outer.path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .spawn()
@@ -328,7 +369,7 @@ mod tests {
 
             let start = Instant::now();
             let cli = loop {
-                if let Some(pid) = fs::read_to_string(outer.0.join("cli-pid"))
+                if let Some(pid) = fs::read_to_string(outer.path.join("cli-pid"))
                     .ok()
                     .and_then(|pid| pid.parse::<u32>().ok())
                 {
@@ -345,12 +386,12 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             };
-            let work = fs::read_to_string(outer.0.join("work-path")).unwrap();
-            let browser: u32 = fs::read_to_string(outer.0.join("browser-pid"))
+            let work = fs::read_to_string(outer.path.join("work-path")).unwrap();
+            let browser: u32 = fs::read_to_string(outer.path.join("browser-pid"))
                 .unwrap()
                 .parse()
                 .unwrap();
-            let descendant: u32 = fs::read_to_string(outer.0.join("browser-descendant"))
+            let descendant: u32 = fs::read_to_string(outer.path.join("browser-descendant"))
                 .unwrap()
                 .parse()
                 .unwrap();

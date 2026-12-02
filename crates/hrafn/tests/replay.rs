@@ -3,7 +3,7 @@
 use hrafn_proto::{Request, Response};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use hrafn::transport::{self, Listener};
+use hrafn::transport::Listener;
 use std::io::{BufRead, BufReader, Write};
 use std::sync::{Arc, Mutex};
 use std::path::PathBuf;
@@ -48,7 +48,8 @@ fn run_plan(
     let host = state.clone();
     std::thread::spawn(move || {
         while let Ok(mut stream) = listener.accept() {
-            transport::set_read_timeout(&stream, Duration::from_secs(2));
+            #[cfg(unix)]
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut line = String::new();
             if BufReader::new(&stream).read_line(&mut line).is_err() || line.is_empty() {
                 continue;

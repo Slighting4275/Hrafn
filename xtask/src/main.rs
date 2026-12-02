@@ -6,6 +6,7 @@
 //!            installed browser, copy the extension to ~/Downloads/Hrafn-Extension*,
 //!            then run `hrafn setup` to walk through loading it
 //!   windows  cross-build the Windows release (target/hrafn-windows.zip) with zig
+//!   update-packages  build the Linux and Windows ZIPs for the main update channel
 //!   e2e-firefox  end-to-end test of the Firefox build in a throwaway headless LibreWolf
 //!   e2e      end-to-end test in a throwaway headless Brave (your browser is untouched),
 //!            sandboxed exactly like your Brave (needs the system host installed);
@@ -13,20 +14,21 @@
 //!   bench    time verified CLI commands in a throwaway headless Brave
 
 mod e2e;
-mod e2e_firefox;
 mod pack;
 
-use base64::Engine;
 use sha2::{Digest, Sha256};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use hrafn_proto::browsers::{BROWSERS, Family};
+#[cfg(unix)]
+use hrafn_proto::browsers::BROWSERS;
+use hrafn_proto::browsers::Family;
 
 pub fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
 }
 
+#[cfg(unix)]
 fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").expect("HOME is not set"))
 }
@@ -55,12 +57,7 @@ fn public_key() -> String {
 
 /// Chrome's extension ID: first 128 bits of SHA-256(public key), hex digits 0-f as a-p.
 pub fn extension_id() -> String {
-    let der = base64::engine::general_purpose::STANDARD.decode(public_key()).expect("key");
-    Sha256::digest(der)[..16]
-        .iter()
-        .flat_map(|b| [b >> 4, b & 15])
-        .map(|n| (b'a' + n) as char)
-        .collect()
+    hrafn_proto::browsers::chromium_extension_id(&public_key()).expect("extension public key")
 }
 
 pub fn dist() -> PathBuf {
@@ -68,11 +65,13 @@ pub fn dist() -> PathBuf {
 }
 
 /// The command line client.
+#[cfg(unix)]
 pub fn cli_binary() -> PathBuf {
     root().join("target/release/hrafn")
 }
 
 /// The native messaging host the browser starts.
+#[cfg(unix)]
 pub fn host_binary() -> PathBuf {
     root().join("target/release/hrafn-host")
 }
@@ -125,6 +124,7 @@ pub fn build() {
 
 /// The Windows release, cross-built with zig (needs `zig` and the Rust target
 /// x86_64-pc-windows-gnu: `rustup target add x86_64-pc-windows-gnu`).
+#[cfg(unix)]
 fn windows() {
     build();
     let root = root();
@@ -183,9 +183,11 @@ pub fn host_manifest_for(family: Family, program: &Path) -> String {
 
 /// Where the browser-side host must live: sandboxes (firejail's AppArmor profile)
 /// only let browsers run programs from system folders like this one.
+#[cfg(unix)]
 pub const SYSTEM_HOST: &str = "/usr/local/libexec/hrafn/hrafn-host";
 
 /// Is the installed system host the same program we just built?
+#[cfg(unix)]
 pub fn system_host_current() -> bool {
     match (std::fs::read(SYSTEM_HOST), std::fs::read(host_binary())) {
         (Ok(a), Ok(b)) => a == b,
@@ -193,11 +195,13 @@ pub fn system_host_current() -> bool {
     }
 }
 
+#[cfg(unix)]
 pub fn sudo_install_command() -> String {
     format!("sudo install -D -m 755 {} {SYSTEM_HOST}", host_binary().display())
 }
 
 /// Copy then rename, so a running host keeps its old file and nothing is half-written.
+#[cfg(unix)]
 pub fn install_program(src: &Path, dst: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let dir = dst.parent().unwrap();
@@ -218,9 +222,12 @@ fn copy_extension(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn install(run_setup: bool) {
     build();
     let home = home();
+    let update_state = hrafn_proto::install::linux_update_dir(&home);
+    let update_lock = hrafn_proto::install::lock_updates(&update_state).expect("lock Hrafn installation");
     // The command you type.
     install_program(&cli_binary(), &home.join(".local/bin/hrafn"));
 
@@ -255,6 +262,8 @@ fn install(run_setup: bool) {
     copy_extension(&dist(), &chromium).unwrap();
     copy_extension(&dist_firefox(), &firefox).unwrap();
     std::fs::copy(pack::xpi_path(&dist_firefox()), pack::xpi_path(&firefox)).unwrap();
+    hrafn_proto::install::record_manual_install(&update_state).expect("reset Hrafn update state");
+    drop(update_lock);
     eprintln!("extension copied to {} (Firefox: {} and {})", chromium.display(), firefox.display(), pack::xpi_path(&firefox).display());
 
     if !run_setup {
@@ -271,9 +280,17 @@ fn install(run_setup: bool) {
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("build") => build(),
+        #[cfg(unix)]
         Some("install") => install(!std::env::args().any(|a| a == "--no-setup")),
+        #[cfg(unix)]
         Some("windows") => windows(),
-        Some("e2e-firefox") => std::process::exit(e2e_firefox::run()),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        Some("update-packages") => {
+            windows();
+            pack::linux_release(&root(), &dist(), &dist_firefox()).expect("build Linux update package");
+        }
+        #[cfg(unix)]
+        Some("e2e-firefox") => std::process::exit(e2e::firefox::run()),
         Some("e2e") => {
             let code = e2e::run(std::env::args().any(|a| a == "--unsandboxed"));
             std::process::exit(code);
@@ -283,7 +300,7 @@ fn main() {
             std::process::exit(code);
         }
         Some("id") => println!("{}", extension_id()),
-        _ => eprintln!("usage: cargo xtask <build|install [--no-setup]|windows|e2e|e2e-firefox|bench|id>"),
+        _ => eprintln!("usage: cargo xtask <build|install [--no-setup]|windows|update-packages|e2e|e2e-firefox|bench|id>"),
     }
 }
 

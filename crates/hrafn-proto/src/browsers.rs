@@ -155,6 +155,20 @@ pub const BROWSERS: &[Browser] = &[
 /// The Firefox extension's ID (Firefox names extensions by ID, not by key).
 pub const FIREFOX_EXTENSION_ID: &str = "hrafn@hrafn.extension";
 
+/// Chrome's extension ID is the first 128 bits of SHA-256(public key),
+/// with hexadecimal digits written as a-p.
+#[cfg(feature = "chromium-id")]
+pub fn chromium_extension_id(key: &str) -> Result<String, base64::DecodeError> {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let der = base64::engine::general_purpose::STANDARD.decode(key)?;
+    Ok(Sha256::digest(der)[..16]
+        .iter()
+        .flat_map(|b| [b >> 4, b & 15])
+        .map(|n| (b'a' + n) as char)
+        .collect())
+}
+
 /// The native host manifest a browser family reads: it names the host program
 /// and the only extension allowed to start it.
 pub fn host_manifest(family: Family, program: &str, chromium_extension_id: &str) -> serde_json::Value {

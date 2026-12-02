@@ -1,8 +1,8 @@
 # Hrafn
 
 Drive your real browser from the terminal: open pages, read them, click, type,
-take screenshots, and watch console and network activity. Your own browser,
-logins and profile, nothing sent anywhere.
+take screenshots, and watch console and network activity. Hrafn uses your own
+browser profile and keeps browser data on your computer.
 
 Runs on Linux and Windows, with Brave, Chrome, Chromium, Edge, Vivaldi, Opera,
 Firefox and LibreWolf. Chromium-family browsers get every command; Firefox and
@@ -110,6 +110,40 @@ People unzip it and double-click `setup.cmd` (no administrator rights needed).
 every browser under `HKEY_CURRENT_USER`, adds it to PATH, and then walks through
 loading the extension as above. Windows has no browser sandbox like firejail, so
 there is no root step.
+
+Run `hrafn.exe setup --install-only` to install and register the host without
+opening a browser. The combination `--no-open --no-wait` prints the steps
+without installing, querying a browser, or waiting.
+
+### Automatic updates
+
+After installing an updater-capable build, run `hrafn update enable` once as
+your regular user. Hrafn checks every 15 minutes while you are signed in. It
+uses a systemd user timer on x86-64 Linux and a per-user Scheduled Task on
+64-bit Windows. You can use `hrafn update now` on Linux without systemd.
+
+```sh
+hrafn update status    # show the installed commit build and last result
+hrafn update check     # look for a new build
+hrafn update now       # install the latest build now
+hrafn update disable   # turn off background checks
+```
+
+Each push to GitHub `main` runs the tests and builds both packages. A successful
+run publishes them to [Hrafn Releases](https://github.com/Slighting4275/Hrafn/releases).
+Updates follow the latest successful build even when the app version stays the
+same. Hrafn checks the package's SHA-256 and retries interrupted installations.
+Normal browser commands never wait for an update check.
+
+On Windows, the CLI, native host, and extension packages update in the user
+install. If Windows holds a file open, the updater retries at the next check.
+On Linux, the CLI and extension packages update in your home directory.
+`hrafn update status` shows the `sudo install` command when a new host is staged
+for `/usr/local/libexec/hrafn/hrafn-host`.
+
+Restart the browser or reload the unpacked extension to pick up new extension
+files. Firefox temporary add-ons can be reloaded in `about:debugging`. If you
+installed the LibreWolf `.xpi`, reinstall it from the updated file.
 
 ### Firefox and LibreWolf
 
@@ -223,9 +257,11 @@ cargo xtask e2e-firefox
 cargo xtask bench --samples 5
 ```
 
-Windows, cross-built and run under [Wine](https://www.winehq.org) (zig as the
-C compiler and linker; `cargo xtask windows` writes the same wrappers to
-`target/zig-windows`):
+### Windows setup and transport under Wine
+
+Use [Wine](https://www.winehq.org) for Windows installer, registry, and
+named-pipe checks. `cargo xtask windows` creates the Zig compiler and linker
+wrappers in `target/zig-windows`.
 
 ```sh
 cargo xtask windows   # also creates target/zig-windows
@@ -235,18 +271,52 @@ export PATH=$PWD/target/zig-windows/bin:$PATH \
 cargo test -p hrafn --target x86_64-pc-windows-gnu --config "target.x86_64-pc-windows-gnu.runner='wine'"
 ```
 
+For an installer smoke test, use a throwaway Wine prefix to run
+`wine target/hrafn-windows/hrafn.exe setup --install-only`. Run `hrafn.exe doctor`
+under the same prefix to inspect the host registrations.
+
+### Native Windows browser checks and timing
+
+For browser behavior and Windows–Linux timings, open the
+[Native browser benchmark](https://github.com/Slighting4275/Hrafn/actions/workflows/native-browser-benchmark.yml)
+in GitHub Actions, choose **Run workflow**, and select the branch to test.
+The hosted runners use the same pinned Chrome for Testing version and the
+same fixtures. The workflow builds the Win64 ZIP, runs both benchmarks, and
+runs the browser regression suite on Windows. Check the job logs for timings,
+runner CPU models, and test results.
+
+### Running browser fixtures locally
+
 `e2e-firefox` loads the add-on into a throwaway headless LibreWolf or Firefox
 (set `FIREFOX_BIN`) the way people do, as a temporary add-on, with its own HOME
 and config folders, and drives a local test page through the real host and CLI.
 
-Browser tests and benchmarks build Hrafn and run headlessly in a throwaway Brave
-profile against a local test site. Both print the source SHA-256 for the build
-under test. They stop their browser and clean up the profile on Ctrl-C and
-SIGTERM.
+Browser tests and benchmarks run headlessly in a throwaway Brave profile
+against a local test site. They print the fixture source SHA-256 and clean up
+the browser and profile on Ctrl-C and, on Linux, SIGTERM. A shutdown failure
+leaves the profile in place and reports its path.
 
 Use `e2e --unsandboxed` for the direct Brave binary, or `e2e` to test through
 the Firejail wrapper with the current system host installed. The benchmark uses
 the direct binary. Set `BRAVE_BIN` to select another Brave executable.
+
+Run the same benchmark on Windows from a source checkout in a test account or
+VM. Extract the Windows package built from that checkout, install it in that
+account, and point the runner at the package and the Brave executable. For
+example, in PowerShell run the following.
+
+```powershell
+$env:HRAFN_TEST_PACKAGE = 'C:\test\hrafn'
+$env:BRAVE_BIN = 'C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe'
+& (Join-Path $env:HRAFN_TEST_PACKAGE 'hrafn.exe') setup --install-only
+cargo xtask bench --samples 20
+cargo xtask e2e
+```
+
+The Windows runner checks that the installed binaries match the package. It
+uses the existing registry registration, a unique named pipe, and a separate
+browser profile. The Linux runner builds Hrafn before launching the fixture.
+Use the same browser version and sample count to compare timings.
 
 The benchmark checks each action's effect and prints the median and range for
 each CLI round trip. `--samples` sets the number of samples per action and

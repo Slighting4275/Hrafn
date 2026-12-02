@@ -1,0 +1,130 @@
+name: Native browser benchmark
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: 1.99.0
+  CHROME_VERSION: 158.0.8127.91
+  CARGO_TERM_COLOR: never
+
+jobs:
+  linux:
+    name: Linux benchmark and Win64 package
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install pinned build tools
+        shell: bash
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustup target add wasm32-unknown-unknown x86_64-pc-windows-gnu
+
+          mkdir -p "$RUNNER_TEMP/hrafn-tools"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz \
+            -o "$RUNNER_TEMP/hrafn-zig.tar.xz"
+          printf '%s  %s\n' '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a' \
+            "$RUNNER_TEMP/hrafn-zig.tar.xz" | sha256sum -c -
+          tar -xf "$RUNNER_TEMP/hrafn-zig.tar.xz" -C "$RUNNER_TEMP/hrafn-tools" --strip-components 1
+
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz \
+            -o "$RUNNER_TEMP/hrafn-wasm-bindgen.tar.gz"
+          tar -xf "$RUNNER_TEMP/hrafn-wasm-bindgen.tar.gz" -C "$RUNNER_TEMP/hrafn-tools" --strip-components 1
+          echo "$RUNNER_TEMP/hrafn-tools" >> "$GITHUB_PATH"
+      - name: Build the Win64 release package
+        shell: bash
+        run: |
+          rustc --version
+          zig version
+          wasm-bindgen --version
+          cargo xtask windows
+          unzip -tq target/hrafn-windows.zip
+          sha256sum target/hrafn-windows.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hrafn-win64-package
+          path: target/hrafn-windows.zip
+          if-no-files-found: error
+          retention-days: 2
+      - name: Run the Linux browser benchmark
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/linux64/chrome-linux64.zip" \
+            -o "$RUNNER_TEMP/hrafn-chrome.zip"
+          unzip -q "$RUNNER_TEMP/hrafn-chrome.zip" -d "$RUNNER_TEMP"
+          export BRAVE_BIN="$RUNNER_TEMP/chrome-linux64/chrome"
+          "$BRAVE_BIN" --version
+          lscpu | grep -E '^CPU\(s\):|^Model name:'
+          cargo xtask bench --samples 20 2>&1 | tee linux-benchmark.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: linux-benchmark
+          path: linux-benchmark.log
+          if-no-files-found: ignore
+          retention-days: 2
+
+  windows:
+    name: Native Windows benchmark and browser tests
+    needs: linux
+    if: ${{ !cancelled() }}
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: hrafn-win64-package
+          path: ${{ runner.temp }}\hrafn-package
+      - name: Prepare the package and matching browser
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $package = Join-Path $env:RUNNER_TEMP 'hrafn-package'
+          Get-FileHash (Join-Path $package 'hrafn-windows.zip') -Algorithm SHA256
+          Expand-Archive (Join-Path $package 'hrafn-windows.zip') $package
+          $env:HRAFN_TEST_PACKAGE = Join-Path $package 'hrafn'
+          & (Join-Path $env:HRAFN_TEST_PACKAGE 'hrafn.exe') setup --install-only
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "HRAFN_TEST_PACKAGE=$env:HRAFN_TEST_PACKAGE" >> $env:GITHUB_ENV
+
+          $chromeZip = Join-Path $env:RUNNER_TEMP 'hrafn-chrome.zip'
+          Invoke-WebRequest -Uri "https://storage.googleapis.com/chrome-for-testing-public/$env:CHROME_VERSION/win64/chrome-win64.zip" -OutFile $chromeZip
+          Expand-Archive $chromeZip $env:RUNNER_TEMP
+          $browser = Join-Path $env:RUNNER_TEMP 'chrome-win64\chrome.exe'
+          (Get-Item $browser).VersionInfo.ProductVersion
+          "BRAVE_BIN=$browser" >> $env:GITHUB_ENV
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber
+          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfLogicalProcessors
+      - name: Run the Windows browser benchmark
+        shell: pwsh
+        run: |
+          cargo xtask bench --samples 20 2>&1 | Tee-Object -FilePath windows-benchmark.log
+          exit $LASTEXITCODE
+      - name: Run the Windows browser regression suite
+        shell: pwsh
+        run: |
+          cargo xtask e2e 2>&1 | Tee-Object -FilePath windows-e2e.log
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: windows-benchmark
+          path: |
+            windows-benchmark.log
+            windows-e2e.log
+          if-no-files-found: ignore
+          retention-days: 2

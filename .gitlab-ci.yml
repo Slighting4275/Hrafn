@@ -21,3 +21,22 @@ wasm-check:
   script:
     - rustup target add wasm32-unknown-unknown
     - cargo check --locked -p hrafn-ext --target wasm32-unknown-unknown
+
+windows-check:
+  stage: check
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" || ($CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH)'
+      changes:
+        - .gitlab-ci.yml
+        - .cargo/**/*
+        - Cargo.toml
+        - Cargo.lock
+        - crates/hrafn/**/*
+        - crates/hrafn-proto/**/*
+        - xtask/**/*
+  before_script:
+    - apt-get update
+    - apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix
+    - rustup target add x86_64-pc-windows-gnu
+  script:
+    - cargo check --locked -p hrafn -p xtask --target x86_64-pc-windows-gnu

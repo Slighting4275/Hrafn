@@ -11,25 +11,48 @@ pub use std::os::unix::net::UnixStream as Stream;
 #[cfg(windows)]
 pub use std::fs::File as Stream;
 
-/// Connect to a host's endpoint.
 #[cfg(unix)]
-pub fn connect(endpoint: &Path) -> io::Result<Stream> {
-    Stream::connect(endpoint)
-}
+pub type Client = Stream;
 
-/// Connect to a host's endpoint, and refuse a pipe served by another user.
 #[cfg(windows)]
-pub fn connect(endpoint: &Path) -> io::Result<Stream> {
-    crate::windows::connect_pipe(endpoint)
+pub use crate::windows::PipeClient as Client;
+
+/// Connect to a host's endpoint.
+pub fn connect(endpoint: &Path) -> io::Result<Client> {
+    connect_first(&[endpoint], Duration::from_secs(2))
 }
 
-/// Bound how long a read may wait (Unix only: pipe reads have no timeout, and the
-/// host always answers within its own command timeout).
-pub fn set_read_timeout(stream: &Stream, timeout: Duration) {
+/// Try every endpoint before waiting on a busy pipe.
+pub fn connect_first(endpoints: &[impl AsRef<Path>], wait: Duration) -> io::Result<Client> {
     #[cfg(unix)]
-    let _ = stream.set_read_timeout(Some(timeout));
+    {
+        let _ = wait;
+        let mut error = io::Error::from(io::ErrorKind::NotFound);
+        for endpoint in endpoints {
+            match Client::connect(endpoint) {
+                Ok(stream) => return Ok(stream),
+                Err(next) => error = next,
+            }
+        }
+        Err(error)
+    }
     #[cfg(windows)]
-    let _ = (stream, timeout);
+    crate::windows::connect_pipes(endpoints, wait)
+}
+
+/// Bound the time spent writing a request and reading its response.
+pub fn set_timeout(client: &mut Client, timeout: Duration) -> io::Result<()> {
+    let timeout = timeout.max(Duration::from_millis(1));
+    #[cfg(unix)]
+    {
+        client.set_read_timeout(Some(timeout))?;
+        client.set_write_timeout(Some(timeout))
+    }
+    #[cfg(windows)]
+    {
+        client.set_timeout(timeout);
+        Ok(())
+    }
 }
 
 /// The host side: accepts CLI connections.

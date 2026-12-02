@@ -2,6 +2,7 @@
 
 use crate::http::{Command, HttpSettings};
 use crate::network::NetworkLog;
+use crate::page;
 use futures_util::lock::Mutex;
 use hrafn_proto::Request;
 use serde_json::{Value, json};
@@ -37,6 +38,7 @@ impl Tabs {
 
 #[derive(Default)]
 pub(crate) struct Tab {
+    pub(crate) page: page::Commands,
     data: RefCell<TabData>,
     http: HttpSettings,
     transition: Mutex<()>,

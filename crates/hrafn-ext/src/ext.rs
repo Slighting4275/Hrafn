@@ -3,14 +3,14 @@
 use crate::js::{self, call, from_js, get, now, sleep, to_js};
 use crate::debugger::{BrowserDebugger, Recording, Tab, Tabs};
 use crate::navigation::{self, ObservedTab};
-use crate::page::{self, DEFAULT_MAX_CHARS, EXTENSION_FRAME_DENIED, NO_DEBUGGER, PAGE_FALLBACK_NOTICE, PageAdapter, arg, arg_str, bounded_text, js_str};
+use crate::page::{DEFAULT_MAX_CHARS, EXTENSION_FRAME_DENIED, NO_DEBUGGER, PAGE_FALLBACK_NOTICE, PageAdapter, arg, arg_str, bounded_text, js_str};
 use crate::{ax, keys};
 use hrafn_proto::Request;
-use hrafn_proto::command::{Click, TargetPoint};
+use hrafn_proto::command::TargetPoint;
 use js_sys::{Function, Reflect};
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -23,8 +23,6 @@ struct State {
     main_eval: Option<Function>,
     tabs: Tabs,
     style_seq: u32,
-    click_seq: u64,
-    clicking_tabs: HashSet<i64>,
 }
 
 /// Page-side recorder. It has to be JavaScript because it runs inside the page; it
@@ -74,24 +72,6 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
 
 fn browser_tab(tab: i64) -> Result<Rc<Tab>, String> {
     with(|state| state.tabs.get(tab)).ok_or_else(|| format!("there is no tab {tab} (see `hrafn tabs`)"))
-}
-
-struct ClickGuard(i64);
-
-impl ClickGuard {
-    fn acquire(tab: i64) -> Result<Self, String> {
-        if with(|s| s.clicking_tabs.insert(tab)) {
-            Ok(Self(tab))
-        } else {
-            Err("a click is already in progress on this tab".into())
-        }
-    }
-}
-
-impl Drop for ClickGuard {
-    fn drop(&mut self) {
-        with(|s| s.clicking_tabs.remove(&self.0));
-    }
 }
 
 fn closure1(f: impl FnMut(JsValue) + 'static) -> JsValue {
@@ -548,33 +528,14 @@ async fn dispatch(r: &Request) -> Result<Value, String> {
         }
         _ => {
             let tab = target_tab(r).await?;
-            if !has_debugger() {
-                return page_only_command(r, tab).await;
-            }
-            let _click_guard = if r.cmd == Click::NAME { Some(ClickGuard::acquire(tab)?) } else { None };
-            page::execute(&ChromePage(tab), r).await
+            browser_tab(tab)?.page.execute(&ChromePage(tab), r).await
         }
     }
 }
 
-/// What a debugger-less browser can still do.
-const NO_DEBUGGER_HELP: &str = "Available here: status, tabs, open, navigate, back, forward, reload, tab, \
-read (page text), html, click/type/focus/select by CSS selector, wait-for, eval, screenshot (visible area), cookies.";
-
 /// Does this browser give extensions the debugger API? (Firefox does not.)
 fn has_debugger() -> bool {
     !js::path(&["chrome", "debugger"]).is_undefined()
-}
-
-/// A tab command in a browser without a debugger: page scripts and tab APIs only.
-async fn page_only_command(r: &Request, tab: i64) -> Result<Value, String> {
-    match r.cmd.as_str() {
-        "eval" => main_world_eval(tab, &arg_str(r, "code")?).await,
-        "screenshot" => visible_screenshot(r, tab).await,
-        cmd => page::execute(&ChromePage(tab), r).await.map_err(|e| {
-            if e.contains(NO_DEBUGGER) { format!("`{cmd}` needs the debugger, and {NO_DEBUGGER}. {NO_DEBUGGER_HELP}") } else { e }
-        }),
-    }
 }
 
 /// `eval` without the debugger: run the code in the page's own world. The page's
@@ -595,12 +556,7 @@ async fn main_world_eval(tab: i64, code: &str) -> Result<Value, String> {
 }
 
 /// `screenshot` without the debugger: the visible part of the tab.
-async fn visible_screenshot(r: &Request, tab: i64) -> Result<Value, String> {
-    if arg(r, "target").is_string() || arg(r, "full").as_bool().unwrap_or(false) {
-        return Err(format!(
-            "element and full-page screenshots need the debugger, and {NO_DEBUGGER}. A plain `hrafn screenshot` captures the visible area."
-        ));
-    }
+async fn capture_visible_tab(tab: i64) -> Result<String, String> {
     let t = from_js(call(&["chrome", "tabs"], "update", vec![JsValue::from(tab as f64), to_js(&json!({"active": true}))]).await?);
     // Give the browser a frame to show the tab it just switched to.
     sleep(150).await;
@@ -618,9 +574,7 @@ async fn visible_screenshot(r: &Request, tab: i64) -> Result<Value, String> {
             }
         })?;
     let url = shot.as_string().ok_or("the browser returned no image")?;
-    let data = url.split_once("base64,").map(|(_, d)| d.to_owned()).ok_or("the browser returned no image")?;
-    let dpr = main_world_eval(tab, "window.devicePixelRatio").await.ok().and_then(|v| v.as_f64()).unwrap_or(1.0);
-    Ok(json!({"data": data, "dpr": dpr, "origin": [0.0, 0.0]}))
+    url.split_once("base64,").map(|(_, d)| d.to_owned()).ok_or_else(|| "the browser returned no image".into())
 }
 
 async fn main_page_action(tab: i64, url: &str, command: &str, args: &Value) -> Result<Value, String> {
@@ -642,6 +596,10 @@ async fn main_page_action(tab: i64, url: &str, command: &str, args: &Value) -> R
 struct ChromePage(i64);
 
 impl PageAdapter for ChromePage {
+    fn has_debugger(&self) -> bool {
+        has_debugger()
+    }
+
     async fn check_debugger(&self) -> Result<(), String> {
         cdp(self.0, "Runtime.evaluate", json!({"expression": "true", "returnByValue": true})).await?;
         Ok(())
@@ -653,6 +611,14 @@ impl PageAdapter for ChromePage {
 
     async fn evaluate(&self, expression: &str) -> Result<Value, String> {
         eval(self.0, expression).await
+    }
+
+    async fn main_world_eval(&self, code: &str) -> Result<Value, String> {
+        main_world_eval(self.0, code).await
+    }
+
+    async fn capture_visible_tab(&self) -> Result<String, String> {
+        capture_visible_tab(self.0).await
     }
 
     async fn tab_info(&self) -> Result<Value, String> {
@@ -669,20 +635,13 @@ impl PageAdapter for ChromePage {
         Ok((x, y, target))
     }
 
-    async fn send_click(&self, x: f64, y: f64, button: &str, count: u32) -> Result<(), String> {
+    async fn send_click_once(&self, x: f64, y: f64, button: &str, count: u32) -> Result<(), String> {
         for n in 1..=count {
             for event in ["mousePressed", "mouseReleased"] {
                 cdp_raw(self.0, "Input.dispatchMouseEvent", mouse_event(event, x, y, button, n)).await?;
             }
         }
         Ok(())
-    }
-
-    fn next_click_id(&self) -> String {
-        with(|state| {
-            state.click_seq = state.click_seq.wrapping_add(1);
-            state.click_seq.to_string()
-        })
     }
 
     fn network_activity(&self) -> (usize, f64) {

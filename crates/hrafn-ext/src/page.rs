@@ -3,6 +3,8 @@
 use hrafn_proto::Request;
 use hrafn_proto::command::{Click, Condition, TargetPoint, WaitFor, WaitStable};
 use serde_json::{Value, json};
+use std::cell::Cell;
+use std::future::Future;
 
 pub(crate) const DEFAULT_MAX_CHARS: usize = 30_000;
 pub(crate) const EXTENSION_FRAME_DENIED: &str =
@@ -13,11 +15,16 @@ pub(crate) const PAGE_FALLBACK_NOTICE: &str = "The debugger is not available on 
 pub(crate) const NO_DEBUGGER: &str = "this browser gives extensions no debugger";
 
 const DOCUMENT_CHANGED: &str = "the web page changed before Hrafn could act";
+const NO_DEBUGGER_HELP: &str = "Available here: status, tabs, open, navigate, back, forward, reload, tab, \
+read (page text), html, click/type/focus/select by CSS selector, wait-for, eval, screenshot (visible area), cookies.";
 
 pub(crate) trait PageAdapter {
+    fn has_debugger(&self) -> bool;
     async fn check_debugger(&self) -> Result<(), String>;
     async fn debugger_command(&self, request: &Request) -> Result<Value, String>;
     async fn evaluate(&self, expression: &str) -> Result<Value, String>;
+    async fn main_world_eval(&self, code: &str) -> Result<Value, String>;
+    async fn capture_visible_tab(&self) -> Result<String, String>;
     async fn tab_info(&self) -> Result<Value, String>;
     async fn main_page_action(
         &self,
@@ -25,34 +32,109 @@ pub(crate) trait PageAdapter {
         command: &str,
         args: &Value,
     ) -> Result<Value, String>;
-    async fn move_pointer_to(&self, target: &TargetPoint<'_>) -> Result<(f64, f64, String), String>;
-    async fn send_click(&self, x: f64, y: f64, button: &str, count: u32) -> Result<(), String>;
-    fn next_click_id(&self) -> String;
+    async fn move_pointer_to(&self, target: &TargetPoint<'_>)
+    -> Result<(f64, f64, String), String>;
+    /// Dispatch the click without reattaching or retrying any input event.
+    async fn send_click_once(&self, x: f64, y: f64, button: &str, count: u32)
+    -> Result<(), String>;
     fn network_activity(&self) -> (usize, f64);
     fn now(&self) -> f64;
     async fn pause(&self, ms: i32);
 }
 
-pub(crate) async fn execute(
-    browser: &impl PageAdapter,
-    request: &Request,
-) -> Result<Value, String> {
-    match request.cmd.as_str() {
-        WaitFor::NAME => return wait_for(browser, WaitFor::decode(&request.args)?).await,
-        WaitStable::NAME => return wait_stable(browser, WaitStable::decode(&request.args)).await,
-        _ => {}
+/// Per-tab command state. A pending click holds the guard through either dispatch
+/// path and any confirmation.
+#[derive(Default)]
+pub(crate) struct Commands {
+    clicking: Cell<bool>,
+    click_seq: Cell<u64>,
+}
+
+impl Commands {
+    pub(crate) async fn execute(
+        &self,
+        browser: &impl PageAdapter,
+        request: &Request,
+    ) -> Result<Value, String> {
+        let cmd = request.cmd.as_str();
+        let has_debugger = browser.has_debugger();
+        let result = match cmd {
+            "eval" if !has_debugger => {
+                return browser.main_world_eval(&arg_str(request, "code")?).await;
+            }
+            "screenshot" if !has_debugger => return visible_screenshot(browser, request).await,
+            WaitFor::NAME => wait_for(browser, has_debugger, WaitFor::decode(&request.args)?).await,
+            WaitStable::NAME => {
+                wait_stable(browser, has_debugger, WaitStable::decode(&request.args)).await
+            }
+            _ => match FallbackCommand::from_name(cmd) {
+                Some(command) => {
+                    self.with_fallback(browser, request, command, has_debugger)
+                        .await
+                }
+                None => browser.debugger_command(request).await,
+            },
+        };
+        result.map_err(|error| {
+            if !has_debugger && error.contains(NO_DEBUGGER) {
+                format!("`{cmd}` needs the debugger, and {NO_DEBUGGER}. {NO_DEBUGGER_HELP}")
+            } else {
+                error
+            }
+        })
     }
-    let Some(command) = FallbackCommand::from_name(&request.cmd) else {
-        return browser.debugger_command(request).await;
-    };
-    // The debugger can stay attached when an extension frame is inserted.
-    // Check access before a command that might change the page.
-    if debugger_result(browser.check_debugger().await)?.is_none() {
-        return page_fallback(browser, request, command).await;
+
+    async fn with_fallback(
+        &self,
+        browser: &impl PageAdapter,
+        request: &Request,
+        command: FallbackCommand,
+        has_debugger: bool,
+    ) -> Result<Value, String> {
+        let _guard = matches!(command, FallbackCommand::Click)
+            .then(|| ClickGuard::acquire(&self.clicking))
+            .transpose()?;
+        // The debugger can stay attached when an extension frame is inserted.
+        // Check access before a command that might change the page.
+        if debugger_value(has_debugger, browser.check_debugger())
+            .await?
+            .is_none()
+        {
+            return page_fallback(browser, request, command).await;
+        }
+        match command {
+            FallbackCommand::Click => click_with_debugger(browser, request, &self.click_seq).await,
+            _ => browser.debugger_command(request).await,
+        }
     }
-    match command {
-        FallbackCommand::Click => click(browser, request).await,
-        _ => browser.debugger_command(request).await,
+}
+
+struct ClickGuard<'a>(&'a Cell<bool>);
+
+impl<'a> ClickGuard<'a> {
+    fn acquire(clicking: &'a Cell<bool>) -> Result<Self, String> {
+        if clicking.replace(true) {
+            Err("a click is already in progress on this tab".into())
+        } else {
+            Ok(Self(clicking))
+        }
+    }
+}
+
+impl Drop for ClickGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+async fn debugger_value<T>(
+    has_debugger: bool,
+    action: impl Future<Output = Result<T, String>>,
+) -> Result<Option<T>, String> {
+    if has_debugger {
+        debugger_result(action.await)
+    } else {
+        Ok(None)
     }
 }
 
@@ -60,14 +142,14 @@ pub(crate) async fn execute(
 fn debugger_result<T>(result: Result<T, String>) -> Result<Option<T>, String> {
     match result {
         Ok(value) => Ok(Some(value)),
-        Err(error) if extension_frame_denied(&error) => Ok(None),
+        Err(error) if debugger_unavailable(&error) => Ok(None),
         Err(error) => Err(error),
     }
 }
 
 /// Errors that mean "use the main-page adapter": the browser has no debugger API
 /// (Firefox), or another extension's frame blocks it (Chromium).
-fn extension_frame_denied(error: &str) -> bool {
+fn debugger_unavailable(error: &str) -> bool {
     error.contains(NO_DEBUGGER)
         || error.starts_with(EXTENSION_FRAME_DENIED)
         || error
@@ -75,7 +157,11 @@ fn extension_frame_denied(error: &str) -> bool {
             .is_some_and(|(_, reason)| reason == EXTENSION_FRAME_DENIED)
 }
 
-async fn click(browser: &impl PageAdapter, request: &Request) -> Result<Value, String> {
+async fn click_with_debugger(
+    browser: &impl PageAdapter,
+    request: &Request,
+    click_seq: &Cell<u64>,
+) -> Result<Value, String> {
     let click = Click::decode(&request.args);
     let Some((x, y, target)) = debugger_result(browser.move_pointer_to(&click.point).await)? else {
         return page_fallback(browser, request, FallbackCommand::Click).await;
@@ -89,7 +175,9 @@ async fn click(browser: &impl PageAdapter, request: &Request) -> Result<Value, S
             .as_str()
             .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
         {
-            let args = json!({"id": browser.next_click_id(), "x": x, "y": y});
+            let id = click_seq.get().wrapping_add(1);
+            click_seq.set(id);
+            let args = json!({"id": id.to_string(), "x": x, "y": y});
             if browser.main_page_action(url, "watchClick", &args).await == Ok(json!(true)) {
                 receipt = Some((url.to_owned(), args));
             }
@@ -98,7 +186,7 @@ async fn click(browser: &impl PageAdapter, request: &Request) -> Result<Value, S
 
     // Once dispatch begins, a lost debugger reply gives no guarantee that the
     // input was delivered. Observe the receipt and never retry or fall back here.
-    let dispatched = browser.send_click(x, y, button, count).await;
+    let dispatched = browser.send_click_once(x, y, button, count).await;
     let confirmed = match receipt {
         Some((url, args)) => {
             browser.main_page_action(&url, "clickReceipt", &args).await == Ok(json!(true))
@@ -217,7 +305,30 @@ async fn page_fallback(
     }
 }
 
-async fn wait_for(browser: &impl PageAdapter, wait: WaitFor<'_>) -> Result<Value, String> {
+async fn visible_screenshot(
+    browser: &impl PageAdapter,
+    request: &Request,
+) -> Result<Value, String> {
+    if arg(request, "target").is_string() || arg(request, "full").as_bool().unwrap_or(false) {
+        return Err(format!(
+            "element and full-page screenshots need the debugger, and {NO_DEBUGGER}. A plain `hrafn screenshot` captures the visible area."
+        ));
+    }
+    let data = browser.capture_visible_tab().await?;
+    let dpr = browser
+        .main_world_eval("window.devicePixelRatio")
+        .await
+        .ok()
+        .and_then(|value| value.as_f64())
+        .unwrap_or(1.0);
+    Ok(json!({"data": data, "dpr": dpr, "origin": [0.0, 0.0]}))
+}
+
+async fn wait_for(
+    browser: &impl PageAdapter,
+    has_debugger: bool,
+    wait: WaitFor<'_>,
+) -> Result<Value, String> {
     let (expr, what) = match wait.condition {
         Condition::Selector(sel) => (
             format!("!!document.querySelector({})", js_str(sel)),
@@ -235,7 +346,7 @@ async fn wait_for(browser: &impl PageAdapter, wait: WaitFor<'_>) -> Result<Value
     let end = browser.now() + wait.timeout_ms;
     let probe_args = wait.probe_args();
     loop {
-        let result = match debugger_result(browser.evaluate(&expr).await) {
+        let result = match debugger_value(has_debugger, browser.evaluate(&expr)).await {
             Ok(None) => {
                 let info = browser.tab_info().await?;
                 let url = info["url"].as_str().ok_or("the tab has no page URL")?;
@@ -264,11 +375,15 @@ async fn wait_for(browser: &impl PageAdapter, wait: WaitFor<'_>) -> Result<Value
     }
 }
 
-async fn wait_stable(browser: &impl PageAdapter, wait: WaitStable) -> Result<Value, String> {
+async fn wait_stable(
+    browser: &impl PageAdapter,
+    has_debugger: bool,
+    wait: WaitStable,
+) -> Result<Value, String> {
     let quiet = wait.quiet_ms;
     let end = browser.now() + wait.timeout_ms;
     loop {
-        match debugger_result(browser.evaluate("document.readyState").await) {
+        match debugger_value(has_debugger, browser.evaluate("document.readyState")).await {
             Ok(Some(ready)) => {
                 let (pending, last) = browser.network_activity();
                 let idle = browser.now() - last;
@@ -342,13 +457,19 @@ pub(crate) fn bounded_text(value: &Value, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::debugger::Tab;
     use futures_util::FutureExt;
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use std::collections::VecDeque;
+    use std::future::pending;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
 
     type Reply = (&'static str, Result<Value, &'static str>);
 
     struct ScriptedPage {
+        has_debugger: bool,
+        hold_click_reply: Cell<bool>,
         replies: RefCell<VecDeque<Reply>>,
         time: Cell<f64>,
     }
@@ -356,8 +477,17 @@ mod tests {
     impl ScriptedPage {
         fn new(replies: impl IntoIterator<Item = Reply>) -> Self {
             Self {
+                has_debugger: true,
+                hold_click_reply: Cell::new(false),
                 replies: RefCell::new(replies.into_iter().collect()),
                 time: Cell::new(1000.0),
+            }
+        }
+
+        fn without_debugger(replies: impl IntoIterator<Item = Reply>) -> Self {
+            Self {
+                has_debugger: false,
+                ..Self::new(replies)
             }
         }
 
@@ -372,19 +502,28 @@ mod tests {
         }
 
         fn run(&self, cmd: &str, args: Value) -> Result<Value, String> {
-            let request = Request {
-                id: 1,
-                tab: Some(7),
-                cmd: cmd.into(),
-                args,
-            };
-            let response = execute(self, &request).now_or_never().unwrap();
+            let tab = Tab::default();
+            let request = request(cmd, args);
+            let response = tab.page.execute(self, &request).now_or_never().unwrap();
             assert!(self.replies.borrow().is_empty());
             response
         }
     }
 
+    fn request(cmd: &str, args: Value) -> Request {
+        Request {
+            id: 1,
+            tab: Some(7),
+            cmd: cmd.into(),
+            args,
+        }
+    }
+
     impl PageAdapter for ScriptedPage {
+        fn has_debugger(&self) -> bool {
+            self.has_debugger
+        }
+
         async fn check_debugger(&self) -> Result<(), String> {
             self.reply("check").map(|_| ())
         }
@@ -395,6 +534,15 @@ mod tests {
 
         async fn evaluate(&self, _: &str) -> Result<Value, String> {
             self.reply("evaluate")
+        }
+
+        async fn main_world_eval(&self, code: &str) -> Result<Value, String> {
+            self.reply(&format!("main eval:{code}"))
+        }
+
+        async fn capture_visible_tab(&self) -> Result<String, String> {
+            self.reply("capture")
+                .map(|value| value.as_str().unwrap().to_owned())
         }
 
         async fn tab_info(&self) -> Result<Value, String> {
@@ -414,20 +562,26 @@ mod tests {
             if command == "settle" {
                 assert_eq!(args, &json!({"quietMs": 25.0, "timeoutMs": 200.0}));
             }
-            self.reply(command)
+            let reply = self.reply(command);
+            if command == "click" && self.hold_click_reply.get() {
+                pending::<()>().await;
+            }
+            reply
         }
 
         async fn move_pointer_to(&self, _: &TargetPoint<'_>) -> Result<(f64, f64, String), String> {
             self.reply("prepare").map(|_| (5.0, 10.0, "#go".into()))
         }
 
-        async fn send_click(&self, x: f64, y: f64, button: &str, count: u32) -> Result<(), String> {
+        async fn send_click_once(
+            &self,
+            x: f64,
+            y: f64,
+            button: &str,
+            count: u32,
+        ) -> Result<(), String> {
             assert_eq!((x, y, button, count), (5.0, 10.0, "left", 1));
             self.reply("send click").map(|_| ())
-        }
-
-        fn next_click_id(&self) -> String {
-            "1".into()
         }
 
         fn network_activity(&self) -> (usize, f64) {
@@ -484,36 +638,98 @@ mod tests {
 
     #[test]
     fn browsers_without_a_debugger_use_the_main_page() {
-        let page = ScriptedPage::new([
-            ("check", Err(NO_DEBUGGER)),
-            tab(),
-            ("click", Ok(Value::Null)),
-            tab(),
-        ]);
+        let page = ScriptedPage::without_debugger([tab(), ("click", Ok(Value::Null)), tab()]);
         assert!(
-            page.run("click", json!({"target": "#go", "at": null, "count": 1, "button": "left"}))
-                .unwrap()
-                .as_str()
-                .unwrap()
-                .starts_with("clicked #go")
+            page.run(
+                "click",
+                json!({"target": "#go", "at": null, "count": 1, "button": "left"})
+            )
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .starts_with("clicked #go")
         );
 
-        let page = ScriptedPage::new([
-            ("check", Err(NO_DEBUGGER)),
-            tab(),
-            ("read", Ok(json!("Page text"))),
-        ]);
+        let page = ScriptedPage::without_debugger([tab(), ("read", Ok(json!("Page text")))]);
         let read = page.run("read", json!({"mode": "both"})).unwrap();
         assert_eq!(read["text"], "Page text");
         assert_eq!(read["notice"], PAGE_FALLBACK_NOTICE);
 
         // A wrapped error (the attach path prefixes context) still counts.
         let page = ScriptedPage::new([
-            ("check", Err("could not attach: this browser gives extensions no debugger")),
+            (
+                "check",
+                Err("could not attach: this browser gives extensions no debugger"),
+            ),
             tab(),
             ("html", Ok(json!("<p>hi</p>"))),
         ]);
-        assert_eq!(page.run("html", json!({"target": "p"})), Ok(json!("<p>hi</p>")));
+        assert_eq!(
+            page.run("html", json!({"target": "p"})),
+            Ok(json!("<p>hi</p>"))
+        );
+    }
+
+    #[test]
+    fn commands_select_firefox_specific_paths_and_keep_debugger_guidance() {
+        let page = ScriptedPage::without_debugger([("main eval:2 + 2", Ok(json!(4)))]);
+        assert_eq!(page.run("eval", json!({"code": "2 + 2"})), Ok(json!(4)));
+
+        let page = ScriptedPage::without_debugger([
+            ("capture", Ok(json!("aW1hZ2U="))),
+            ("main eval:window.devicePixelRatio", Ok(json!(2.0))),
+        ]);
+        assert_eq!(
+            page.run("screenshot", json!({})),
+            Ok(json!({"data": "aW1hZ2U=", "dpr": 2.0, "origin": [0.0, 0.0]}))
+        );
+
+        let page = ScriptedPage::without_debugger([]);
+        assert_eq!(
+            page.run("screenshot", json!({"full": true})),
+            Err(format!(
+                "element and full-page screenshots need the debugger, and {NO_DEBUGGER}. A plain `hrafn screenshot` captures the visible area."
+            ))
+        );
+
+        let page = ScriptedPage::without_debugger([("debugger:find", Err(NO_DEBUGGER))]);
+        assert_eq!(
+            page.run("find", json!({"query": "button"})),
+            Err(format!(
+                "`find` needs the debugger, and {NO_DEBUGGER}. {NO_DEBUGGER_HELP}"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_pending_fallback_click_blocks_another_click_on_the_same_tab() {
+        let page = ScriptedPage::without_debugger([
+            tab(),
+            ("click", Ok(Value::Null)),
+            tab(),
+            ("click", Ok(Value::Null)),
+            tab(),
+        ]);
+        let tab = Tab::default();
+        let commands = &tab.page;
+        let request = request("click", json!({"target": "#go"}));
+        page.hold_click_reply.set(true);
+        {
+            let mut click = pin!(commands.execute(&page, &request));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert_eq!(click.as_mut().poll(&mut cx), Poll::Pending);
+            assert_eq!(
+                commands.execute(&page, &request).now_or_never(),
+                Some(Err("a click is already in progress on this tab".into()))
+            );
+        }
+
+        page.hold_click_reply.set(false);
+        assert_eq!(
+            commands.execute(&page, &request).now_or_never(),
+            Some(Ok(json!("clicked #go — now at http://127.0.0.1/fixture")))
+        );
+        assert!(page.replies.borrow().is_empty());
     }
 
     #[test]

@@ -67,8 +67,8 @@ and prints the one `sudo` command for the system host. Then in
 ## Commands
 
 ```
-hrafn status | tabs | open <url> | navigate <url> | back | forward | reload
-hrafn tab new [url] | tab switch <id> | tab close [id]
+hrafn status | tabs | open <url> [--background] | navigate <url> | back | forward | reload
+hrafn tab new [url] [--background] | tab switch <id> | tab close [id]
 hrafn read [ref] [--tree-only|--text-only] [--max-chars N] | tree | text | diff
 hrafn find <words> [--role ROLE] | html <target>
 hrafn click <target> [--double|--triple|--right] | click --at X,Y

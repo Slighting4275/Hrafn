@@ -17,10 +17,11 @@ USAGE: hrafn [--tab ID] [--json] <command> [args]
 Tabs and pages
   status                       Is the browser connected? (extension + browser version)
   tabs                         List open tabs (* = current target)
-  open <url>                   Open a new tab, wait for it to load, make it current
+  open <url> [--background]    Open a new tab, wait for it to load, make it current
+                               (--background: leave the visible tab and focus alone)
   navigate <url>               Load a URL in the current tab
   back | forward | reload
-  tab new [url] | tab switch <id> | tab close [id]
+  tab new [url] [--background] | tab switch <id> | tab close [id]
 
 Reading
   read [ref] [--tree-only|--text-only] [--max-chars N]
@@ -201,6 +202,16 @@ fn coords(s: &str) -> Result<[f64; 2], String> {
     Ok([p(x)?, p(y)?])
 }
 
+/// `open` arguments. A background tab is created inactive, so the user's visible tab
+/// and window focus stay as they are; omitted when false to keep old requests unchanged.
+fn open_args(url: &str, background: bool) -> Value {
+    if background {
+        json!({ "url": url, "background": true })
+    } else {
+        json!({ "url": url })
+    }
+}
+
 fn need(rest: &[String], n: usize, usage: &str) -> Result<(), String> {
     if rest.len() < n { Err(format!("usage: hrafn {usage}")) } else { Ok(()) }
 }
@@ -216,12 +227,20 @@ pub(crate) fn build(cmd: &str, rest: &[String]) -> Result<(String, Value), Strin
     let out = |name: &str, a: Value| Ok((name.to_string(), a));
     match cmd {
         "status" | "tabs" | "back" | "forward" | "reload" | "detach" => out(cmd, json!({})),
-        "open" | "navigate" => {
-            need(&r, 1, &format!("{cmd} <url>"))?;
+        "open" => {
+            let background = flag(&mut r, "--background");
+            need(&r, 1, "open <url> [--background]")?;
+            out(cmd, open_args(&r[0], background))
+        }
+        "navigate" => {
+            need(&r, 1, "navigate <url>")?;
             out(cmd, json!({ "url": r[0] }))
         }
         "tab" => match r.first().map(String::as_str) {
-            Some("new") => out("open", json!({ "url": r.get(1).cloned().unwrap_or_else(|| "about:blank".into()) })),
+            Some("new") => {
+                let background = flag(&mut r, "--background");
+                out("open", open_args(r.get(1).map(String::as_str).unwrap_or("about:blank"), background))
+            }
             Some("switch") => {
                 let id: i64 = r.get(1).and_then(|s| s.parse().ok()).ok_or("usage: hrafn tab switch <id>")?;
                 out("switch", json!({ "id": id }))
@@ -796,6 +815,11 @@ mod tests {
     fn builds_commands() {
         assert_eq!(b("open", &["https://example.com"]).unwrap(), ("open".into(), json!({"url": "https://example.com"})));
         assert_eq!(b("tab", &["new"]).unwrap().1["url"], "about:blank");
+        assert_eq!(b("open", &["--background", "https://example.com"]).unwrap().1, json!({"url": "https://example.com", "background": true}));
+        assert_eq!(b("open", &["https://example.com", "--background"]).unwrap().1, json!({"url": "https://example.com", "background": true}));
+        assert_eq!(b("tab", &["new", "--background"]).unwrap().1, json!({"url": "about:blank", "background": true}));
+        assert_eq!(b("tab", &["new", "https://example.com", "--background"]).unwrap().1, json!({"url": "https://example.com", "background": true}));
+        assert!(b("open", &["--background"]).is_err());
         assert_eq!(b("tab", &["switch", "42"]).unwrap(), ("switch".into(), json!({"id": 42})));
         assert_eq!(b("type", &["e3", "hello", "world", "--append"]).unwrap().1, json!({"target":"e3","text":"hello world","append":true}));
         assert_eq!(b("read", &["--text-only"]).unwrap().1["mode"], "text");

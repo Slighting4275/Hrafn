@@ -488,7 +488,9 @@ async fn dispatch(r: &Request) -> Result<Value, String> {
             let url = arg_str(r, "url")?;
             // Open blank, attach, then load: console and network logs then cover the
             // page from its very first request.
-            let t = from_js(call(&["chrome", "tabs"], "create", vec![to_js(&json!({"url": "about:blank", "active": true}))]).await?);
+            // --background creates the tab inactive: the user's visible tab and focus stay put.
+            let active = !arg(r, "background").as_bool().unwrap_or(false);
+            let t = from_js(call(&["chrome", "tabs"], "create", vec![to_js(&json!({"url": "about:blank", "active": active}))]).await?);
             let id = t["id"].as_i64().ok_or("could not open a tab")?;
             with(|s| {
                 s.tabs.track(id);

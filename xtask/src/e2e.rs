@@ -607,6 +607,7 @@ fn page_commands(c: &mut Ctx<'_>, site: &str, work: &Path) {
     }
     c.check("tab new", &["tab", "new", &format!("{site}/two")], |o| o.contains("Page two"));
     c.check("tab close", &["tab", "close"], |o| o.contains("closed tab"));
+    background_open(c, site);
     c.check("detach", &["detach"], |o| o.contains("stopped debugging"));
 
 }
@@ -867,6 +868,48 @@ fn site_adapters(c: &mut Ctx<'_>, site: &str, work: &Path) {
 }
 
 /// Tab ids from `hrafn tabs` (lines look like "* 1234567  Title  URL").
+/// The browser's active tab id, from `--json tabs`.
+fn active_tab(c: &Ctx<'_>) -> Option<i64> {
+    let (_, out, _) = c.h(&["--json", "tabs"]);
+    let tabs: serde_json::Value = serde_json::from_str(&out).ok()?;
+    tabs.as_array()?.iter().find(|t| t["active"] == true)?["id"].as_i64()
+}
+
+/// `open --background` loads the page and makes it Hrafn's current tab, while the
+/// browser's active tab stays the one the user was looking at.
+fn background_open(c: &mut Ctx<'_>, site: &str) {
+    let before = active_tab(c);
+    c.check("open --background", &["open", "--background", &format!("{site}/two")], |o| o.contains("Page two"));
+    let after = active_tab(c);
+    if before.is_some() && before == after {
+        eprintln!("PASS open --background leaves the active tab alone");
+    } else {
+        eprintln!("FAIL open --background changed the active tab: {before:?} -> {after:?}");
+        c.failures.push("open --background".into());
+    }
+    c.check("the background tab is Hrafn's current tab", &["tabs"], |o| o.lines().any(|l| l.starts_with('*') && l.contains("/two")));
+    c.check("a background tab still reads", &["text"], |o| o.contains("Page two"));
+    let first = current_tab(c);
+    c.check("tab new --background", &["tab", "new", "--background", &format!("{site}/two")], |o| o.contains("Page two"));
+    if active_tab(c) == before {
+        eprintln!("PASS tab new --background leaves the active tab alone");
+    } else {
+        eprintln!("FAIL tab new --background changed the active tab");
+        c.failures.push("tab new --background".into());
+    }
+    // Close by id: once the current tab is gone, a bare `tab close` would fall back to the active tab.
+    for id in [current_tab(c), first].into_iter().flatten() {
+        c.check("close a background tab", &["tab", "close", &id.to_string()], |o| o.contains("closed tab"));
+    }
+}
+
+/// Hrafn's current tab id, from `--json tabs`.
+fn current_tab(c: &Ctx<'_>) -> Option<i64> {
+    let (_, out, _) = c.h(&["--json", "tabs"]);
+    let tabs: serde_json::Value = serde_json::from_str(&out).ok()?;
+    tabs.as_array()?.iter().find(|t| t["current"] == true)?["id"].as_i64()
+}
+
 fn tab_ids(c: &Ctx<'_>) -> Vec<String> {
     let (_, out, _) = c.h(&["tabs"]);
     out.lines()

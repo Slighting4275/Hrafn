@@ -1,5 +1,9 @@
 //! Packaging: the Firefox add-on, zip files, and the Windows release folder.
 
+#[cfg(unix)]
+use hrafn_proto::install::{self, PackagePaths, Platform};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use hrafn_proto::install::{CHROMIUM, FIREFOX, XPI};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
@@ -189,34 +193,37 @@ pub fn windows_release(root: &Path, chromium_dist: &Path, firefox_dist: &Path) -
     let out = root.join("target/hrafn-windows");
     let _ = std::fs::remove_dir_all(&out);
     std::fs::create_dir_all(&out).unwrap();
-    for exe in ["hrafn.exe", "hrafn-host.exe"] {
-        std::fs::copy(release.join(exe), out.join(exe)).unwrap();
-    }
-    copy_tree(chromium_dist, &out.join("extension"));
-    copy_tree(firefox_dist, &out.join("extension-firefox"));
-    std::fs::copy(xpi_path(firefox_dist), out.join("hrafn.xpi")).unwrap();
+    let sources = PackagePaths::unpacked(&release, Platform::Windows);
+    let targets = PackagePaths::unpacked(&out, Platform::Windows);
+    std::fs::copy(sources.cli, targets.cli).unwrap();
+    std::fs::copy(sources.host, targets.host).unwrap();
+    copy_tree(chromium_dist, &targets.chromium);
+    copy_tree(firefox_dist, &targets.firefox);
+    std::fs::copy(xpi_path(firefox_dist), targets.xpi).unwrap();
     std::fs::write(out.join("README.txt"), WINDOWS_README.replace('\n', "\r\n")).unwrap();
     std::fs::write(
         out.join("setup.cmd"),
         "@echo off\r\ncd /d \"%~dp0\"\r\nhrafn.exe setup\r\necho.\r\npause\r\n",
     )
     .unwrap();
-    let zip = root.join("target/hrafn-windows.zip");
-    write_zip(&zip, &read_tree(&out, "hrafn/").unwrap()).unwrap();
+    let zip = root.join("target").join(Platform::Windows.archive());
+    write_zip(&zip, &read_tree(&out, &format!("{}/", install::ARCHIVE_ROOT)).unwrap()).unwrap();
     eprintln!("Windows release: {}\n             zip: {}", out.display(), zip.display());
     zip
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn linux_release(root: &Path, chromium_dist: &Path, firefox_dist: &Path) -> io::Result<()> {
+    let [cli, host] = Platform::Linux.programs();
+    let archive = install::ARCHIVE_ROOT;
     let mut files = vec![
-        ("hrafn/hrafn".into(), std::fs::read(crate::cli_binary())?),
-        ("hrafn/hrafn-host".into(), std::fs::read(crate::host_binary())?),
-        ("hrafn/hrafn.xpi".into(), std::fs::read(xpi_path(firefox_dist))?),
+        (format!("{archive}/{cli}"), std::fs::read(crate::cli_binary())?),
+        (format!("{archive}/{host}"), std::fs::read(crate::host_binary())?),
+        (format!("{archive}/{XPI}"), std::fs::read(xpi_path(firefox_dist))?),
     ];
-    files.extend(read_tree(chromium_dist, "hrafn/extension/")?);
-    files.extend(read_tree(firefox_dist, "hrafn/extension-firefox/")?);
-    let zip = root.join("target/hrafn-linux-x64.zip");
+    files.extend(read_tree(chromium_dist, &format!("{archive}/{CHROMIUM}/"))?);
+    files.extend(read_tree(firefox_dist, &format!("{archive}/{FIREFOX}/"))?);
+    let zip = root.join("target").join(Platform::Linux.archive());
     write_zip(&zip, &files)?;
     eprintln!("Linux update ZIP: {}", zip.display());
     Ok(())

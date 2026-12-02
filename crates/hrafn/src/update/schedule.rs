@@ -1,6 +1,7 @@
 //! Background checks use the OS scheduler so browser commands stay offline.
 
-use super::{Layout, absolute_env, files};
+use super::absolute_env;
+use hrafn_proto::install::{InstallLayout, replace};
 use std::process::Command;
 
 fn run(command: &mut Command) -> Result<(), String> {
@@ -27,7 +28,7 @@ const TIMER: &str = "[Unit]\nDescription=Check Hrafn main for updates\n\
                      [Install]\nWantedBy=timers.target\n";
 
 #[cfg(target_os = "linux")]
-pub(super) fn enable(layout: &Layout) -> Result<(), String> {
+pub(super) fn enable(layout: &InstallLayout) -> Result<(), String> {
     use std::path::PathBuf;
 
     let config = std::env::var_os("XDG_CONFIG_HOME")
@@ -36,12 +37,13 @@ pub(super) fn enable(layout: &Layout) -> Result<(), String> {
         .unwrap_or(absolute_env("HOME")?.join(".config"));
     let units = config.join("systemd/user");
     let executable = layout
+        .package
         .cli
         .to_str()
         .ok_or("systemd unit path must be UTF-8")?;
     let unit = linux_service(executable);
-    files::replace(&units.join("hrafn-update.service"), unit.as_bytes(), false)?;
-    files::replace(&units.join("hrafn-update.timer"), TIMER.as_bytes(), false)?;
+    replace(&units.join("hrafn-update.service"), unit.as_bytes(), false)?;
+    replace(&units.join("hrafn-update.timer"), TIMER.as_bytes(), false)?;
     run(Command::new("systemctl").args(["--user", "daemon-reload"]))?;
     run(Command::new("systemctl").args(["--user", "enable", "--now", "hrafn-update.timer"]))
         .map_err(|e| {
@@ -117,14 +119,14 @@ fn schtasks() -> Result<Command, String> {
 }
 
 #[cfg(windows)]
-pub(super) fn enable(layout: &Layout) -> Result<(), String> {
+pub(super) fn enable(layout: &InstallLayout) -> Result<(), String> {
     let sid =
         crate::windows::current_user_sid().map_err(|e| format!("get Windows user SID: {e}"))?;
     let powershell =
         absolute_env("SystemRoot")?.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     let xml = task_xml(&sid, &powershell.to_string_lossy());
     let xml_path = layout.state.join("task.xml");
-    files::replace(&xml_path, &xml, false)?;
+    replace(&xml_path, &xml, false)?;
     run(schtasks()?
         .args(["/Create", "/TN", &task_name()?, "/XML"])
         .arg(xml_path)

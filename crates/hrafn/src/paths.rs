@@ -46,14 +46,11 @@ pub fn install_dir() -> PathBuf {
 /// XDG folders). Windows: beside the installed programs.
 pub fn extension_packages() -> [PathBuf; 3] {
     #[cfg(windows)]
-    let base = install_dir();
+    let layout = hrafn_proto::install::InstallLayout::windows(&install_dir());
     #[cfg(not(windows))]
-    let base = home().join("Downloads");
-    #[cfg(windows)]
-    let names = ["extension", "extension-firefox", "hrafn.xpi"];
-    #[cfg(not(windows))]
-    let names = ["Hrafn-Extension", "Hrafn-Extension-Firefox", "Hrafn-Extension-Firefox.xpi"];
-    names.map(|n| base.join(n))
+    let layout = hrafn_proto::install::InstallLayout::linux(&home());
+    let files = layout.package;
+    [files.chromium, files.firefox, files.xpi]
 }
 
 /// Which browser started us, from our parent processes' program paths.

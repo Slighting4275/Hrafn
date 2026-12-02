@@ -213,6 +213,7 @@ pub fn install_program(src: &Path, dst: &Path) {
     eprintln!("installed {}", dst.display());
 }
 
+#[cfg(any(windows, test))]
 fn copy_extension(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
@@ -226,10 +227,18 @@ fn copy_extension(src: &Path, dst: &Path) -> std::io::Result<()> {
 fn install(run_setup: bool) {
     build();
     let home = home();
-    let update_state = hrafn_proto::install::linux_update_dir(&home);
-    let update_lock = hrafn_proto::install::lock_updates(&update_state).expect("lock Hrafn installation");
-    // The command you type.
-    install_program(&cli_binary(), &home.join(".local/bin/hrafn"));
+    use hrafn_proto::install::{InstallLayout, PackagePaths};
+
+    let layout = InstallLayout::linux(&home);
+    let source = PackagePaths {
+        cli: cli_binary(),
+        host: host_binary(),
+        chromium: dist(),
+        firefox: dist_firefox(),
+        xpi: pack::xpi_path(&dist_firefox()),
+    };
+    layout.lock().and_then(|install| install.install_manual(&source)).expect("install Hrafn");
+    eprintln!("installed {}", layout.package.cli.display());
 
     // Register the system host with each installed browser, and make the socket
     // folder in the browser's config folder (sandboxed browsers can write there; the
@@ -254,17 +263,8 @@ fn install(run_setup: bool) {
         eprintln!("\nONE STEP NEEDS ROOT: install the browser-side host where sandboxed browsers may run it:\n\n    {}\n", sudo_install_command());
     }
 
-    // Brave's folder picker only shows XDG folders, so the extension goes to Downloads.
-    // `hrafn setup` looks for these exact names (crates/hrafn/src/paths.rs).
-    let downloads = home.join("Downloads");
-    let chromium = downloads.join("Hrafn-Extension");
-    let firefox = downloads.join("Hrafn-Extension-Firefox");
-    copy_extension(&dist(), &chromium).unwrap();
-    copy_extension(&dist_firefox(), &firefox).unwrap();
-    std::fs::copy(pack::xpi_path(&dist_firefox()), pack::xpi_path(&firefox)).unwrap();
-    hrafn_proto::install::record_manual_install(&update_state).expect("reset Hrafn update state");
-    drop(update_lock);
-    eprintln!("extension copied to {} (Firefox: {} and {})", chromium.display(), firefox.display(), pack::xpi_path(&firefox).display());
+    let files = &layout.package;
+    eprintln!("extension copied to {} (Firefox: {} and {})", files.chromium.display(), files.firefox.display(), files.xpi.display());
 
     if !run_setup {
         return;
@@ -274,7 +274,7 @@ fn install(run_setup: bool) {
         return;
     }
     // Walk the user through loading the extension (prints the clicks, waits for it).
-    let _ = Command::new(home.join(".local/bin/hrafn")).arg("setup").status();
+    let _ = Command::new(&files.cli).arg("setup").status();
 }
 
 fn main() {

@@ -214,27 +214,20 @@ fn home() -> PathBuf {
 /// administrator rights: everything is per user.
 #[cfg(windows)]
 fn windows_install() -> Result<(), String> {
+    use hrafn_proto::install::{InstallLayout, PackagePaths, Platform};
+
     let here = std::env::current_exe().map_err(|e| e.to_string())?;
     let source = here.parent().ok_or("can't find the folder hrafn.exe runs from")?.to_path_buf();
     let dest = paths::install_dir();
     std::fs::create_dir_all(&dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
+    let package = PackagePaths::unpacked(&source, Platform::Windows);
+    let id = chromium_extension_id(&package.chromium.join("manifest.json"))?;
     let same = std::fs::canonicalize(&source).ok() == std::fs::canonicalize(&dest).ok();
     if !same {
-        let update_state = dest.join("updates");
-        let _update_lock = hrafn_proto::install::lock_updates(&update_state)
-            .map_err(|e| format!("lock Hrafn installation: {e}"))?;
         println!("Installing Hrafn to {}", dest.display());
-        for file in ["hrafn.exe", "hrafn-host.exe", "hrafn.xpi"] {
-            replace_file(&source.join(file), &dest.join(file))?;
-        }
-        for dir in ["extension", "extension-firefox"] {
-            copy_dir(&source.join(dir), &dest.join(dir))?;
-        }
-        hrafn_proto::install::record_manual_install(&update_state)
-            .map_err(|e| format!("reset Hrafn update state: {e}"))?;
+        InstallLayout::windows(&dest).lock()?.install_manual(&package)?;
     }
 
-    let id = chromium_extension_id(&dest.join("extension").join("manifest.json"))?;
     let host = paths::system_host();
     let host_str = host.to_string_lossy();
     for family in [Family::Chromium, Family::Firefox] {
@@ -250,38 +243,7 @@ fn windows_install() -> Result<(), String> {
     Ok(())
 }
 
-/// Copy over an existing file even while it runs: Windows lets a running program
-/// be renamed, so the old one moves aside first.
-#[cfg(windows)]
-fn replace_file(src: &Path, dst: &Path) -> Result<(), String> {
-    if !src.is_file() {
-        return Err(format!("{} is missing; unpack the whole Hrafn folder and run setup from there", src.display()));
-    }
-    let old = dst.with_extension("old");
-    let _ = std::fs::remove_file(&old);
-    if dst.exists() {
-        let _ = std::fs::rename(dst, &old);
-    }
-    std::fs::copy(src, dst).map(|_| ()).map_err(|e| format!("copy {} to {}: {e}", src.display(), dst.display()))
-}
-
-#[cfg(windows)]
-fn copy_dir(src: &Path, dst: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
-    let entries = std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            copy_dir(&path, &dst.join(entry.file_name()))?;
-        } else {
-            std::fs::copy(&path, dst.join(entry.file_name())).map_err(|e| format!("copy {}: {e}", path.display()))?;
-        }
-    }
-    Ok(())
-}
-
-/// Chrome's extension ID from the manifest's public key: the first 128 bits of
-/// SHA-256(key), as hex digits written a-p.
+/// Chrome's extension ID from the manifest's public key.
 #[cfg(windows)]
 fn chromium_extension_id(manifest: &Path) -> Result<String, String> {
     let text = std::fs::read_to_string(manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;

@@ -77,7 +77,7 @@ pub(super) fn is_registered() -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const WORKER: &str = r#"
 $ErrorActionPreference = 'Stop'
 $install = Join-Path $env:LOCALAPPDATA 'Programs\hrafn'
@@ -124,15 +124,15 @@ pub(super) fn enable(layout: &Layout) -> Result<(), String> {
         absolute_env("SystemRoot")?.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     let xml = task_xml(&sid, &powershell.to_string_lossy());
     let xml_path = layout.state.join("task.xml");
-    files::replace(&xml_path, xml.as_bytes(), false)?;
+    files::replace(&xml_path, &xml, false)?;
     run(schtasks()?
         .args(["/Create", "/TN", &task_name()?, "/XML"])
         .arg(xml_path)
         .arg("/F"))
 }
 
-#[cfg(windows)]
-fn task_xml(sid: &str, powershell: &str) -> String {
+#[cfg(any(windows, test))]
+fn task_xml(sid: &str, powershell: &str) -> Vec<u8> {
     use base64::Engine;
 
     let script: Vec<u8> = WORKER.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -141,8 +141,8 @@ fn task_xml(sid: &str, powershell: &str) -> String {
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Triggers>
     <RegistrationTrigger><Delay>PT1M</Delay></RegistrationTrigger>
@@ -171,7 +171,13 @@ fn task_xml(sid: &str, powershell: &str) -> String {
   </Actions>
 </Task>
 "#
-    )
+    );
+    // schtasks passes the document to Task Scheduler as Unicode text. Match
+    // the native reader with a UTF-16LE BOM and a UTF-16 XML declaration.
+    [0xff, 0xfe]
+        .into_iter()
+        .chain(xml.encode_utf16().flat_map(u16::to_le_bytes))
+        .collect()
 }
 
 #[cfg(windows)]
@@ -189,15 +195,30 @@ pub(super) fn is_registered() -> bool {
     query().is_ok()
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn scheduled_command_handles_spaces_percent_and_literal_environment_syntax() {
         let unit = linux_service("/tmp/a 100% $HOME \"quoted\"/hrafn");
         assert!(unit.contains(
             r#"ExecStart=:/usr/bin/env -- "/tmp/a 100%% $HOME \"quoted\"/hrafn" update _scheduled"#
         ));
+    }
+
+    #[test]
+    fn windows_task_xml_uses_bom_marked_utf16_and_preserves_the_command_path() {
+        let bytes = task_xml("S-1-5-21-123", r"C:\München & tools\powershell.exe");
+        assert_eq!(&bytes[..2], &[0xff, 0xfe]);
+        let words: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        let xml = String::from_utf16(&words).unwrap();
+        assert!(xml.starts_with(r#"<?xml version="1.0" encoding="UTF-16"?>"#));
+        assert!(xml.contains(r"<Command>C:\München &amp; tools\powershell.exe</Command>"));
+        assert!(xml.contains("<UserId>S-1-5-21-123</UserId>"));
     }
 }

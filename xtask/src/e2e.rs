@@ -37,6 +37,22 @@ fetch("/api/data").then(r => r.json()).then(d => console.log("data", d.n));
 const rightClickTarget = document.getElementById("ctx");
 rightClickTarget.addEventListener("mousemove", (event) => {
   rightClickTarget.dataset.approachButtons = event.buttons;
+  rightClickTarget.dataset.approachTrusted = event.isTrusted;
+});
+const clickTarget = document.getElementById("go");
+let clickTrace;
+let replayHits;
+document.addEventListener("click", (event) => {
+  if (replayHits) replayHits.push(event.isTrusted ? event.target.id : null);
+});
+clickTarget.addEventListener("mousemove", (event) => {
+  if (clickTrace) clickTrace.push([event.type, event.buttons, event.isTrusted]);
+});
+clickTarget.addEventListener("mousedown", (event) => {
+  if (clickTrace) clickTrace.push([event.type, event.buttons, event.isTrusted]);
+});
+clickTarget.addEventListener("click", (event) => {
+  if (clickTrace) clickTrace.push([event.type, event.buttons, event.isTrusted]);
 });
 // Track the last movement onto the source before the press and finish the drag
 // on release. Keep the state synchronous so earlier clicks cannot clear it late.

@@ -96,6 +96,47 @@ fn benchmark(c: &Ctx<'_>, site: &str, work: &Path, samples: usize) -> Result<(),
         expect_text(c, "#out", "clicked")?;
         Ok(elapsed)
     })?;
+    measure("Hover over a different element", samples, |_| {
+        command(c, &["hover", "#go"])?;
+        command(c, &["eval", "delete rightClickTarget.dataset.approachTrusted"])?;
+        let (elapsed, out) = command(c, &["hover", "#ctx"])?;
+        expect(out.starts_with("hovering over #ctx"), "hover acknowledged")?;
+        let (_, observed) = command(c, &["eval", "rightClickTarget.matches(':hover') && rightClickTarget.dataset.approachTrusted === 'true' && rightClickTarget.dataset.approachButtons === '0'"])?;
+        expect(observed == "true", "hover delivered a trusted, unpressed move to its target")?;
+        Ok(elapsed)
+    })?;
+    measure("Move to a button and click", samples, |_| {
+        command(c, &["hover", "#ctx"])?;
+        reset_output(c)?;
+        command(c, &["eval", "clickTrace = []"])?;
+        let (elapsed, out) = command(c, &["click", "#go"])?;
+        expect(out.starts_with("clicked #go"), "click acknowledged")?;
+        let (_, trace) = command(c, &["--json", "eval", "clickTrace"])?;
+        expect(
+            parse(&trace)? == serde_json::json!([["mousemove",0,true],["mousedown",1,true],["click",0,true]]),
+            "the move reached the target before the trusted press and click",
+        )?;
+        expect_text(c, "#out", "clicked")?;
+        Ok(elapsed)
+    })?;
+    let clicks = work.join("alternating-clicks.plan");
+    let targets = ["#go", "#ctx"].repeat(10);
+    let script: String = targets.iter().map(|target| format!("click {target}\n")).collect();
+    std::fs::write(&clicks, script).map_err(|error| format!("write click replay fixture: {error}"))?;
+    let clicks = clicks.to_str().ok_or("fixture plan path is not UTF-8")?;
+    measure("Replay 20 alternating clicks", samples, |_| {
+        command(c, &["hover", "#ctx"])?;
+        command(c, &["eval", "clickTrace = null; replayHits = []"])?;
+        let (elapsed, out) = command(c, &["run", clicks, "--quiet"])?;
+        expect(out == "20 passed, 0 failed", "all clicks replayed")?;
+        let (_, hits) = command(c, &["--json", "eval", "replayHits"])?;
+        expect(
+            parse(&hits)? == serde_json::json!(["go", "ctx"].repeat(10)),
+            "all 20 clicks reached the intended targets in order and exactly once",
+        )?;
+        Ok(elapsed)
+    })?;
+    command(c, &["eval", "replayHits = null"])?;
     measure("Submit a local form with Enter", samples, |sample| {
         let text = format!("bench-{sample}");
         command(c, &["type", "#q", &text])?;

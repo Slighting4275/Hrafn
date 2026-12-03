@@ -311,6 +311,39 @@ fn benchmark(c: &Ctx<'_>, site: &str, work: &Path, samples: usize) -> Result<(),
         Ok(elapsed)
     })?;
     print_times("First streamed chat text", &mut first_bytes);
+    let history = r#"(() => {
+        const words = '<p>A longer prior message in the fixture, with enough text to require layout.</p>'.repeat(10);
+        const thread = document.getElementById('thread');
+        thread.innerHTML = Array.from({length: 900}, (_, i) =>
+            ['user', 'assistant'].map(role =>
+                `<article data-content-search-unit-key="fixture:${i}:${role}"><p>${role} ${i} notes</p>${words}</article>`
+            ).join('')
+        ).join('');
+    })()"#;
+    command(c, &["eval", history])?;
+    measure("Check a long chat's status", samples, |_| {
+        let (elapsed, out) = command(c, &["--json", "chatgpt", "status"])?;
+        let state = parse(&out)?;
+        expect(
+            state["assistant_count"] == 900
+                && state["last"].as_str().is_some_and(|text| text.starts_with("assistant 899 notes")),
+            "status includes the complete answer count and latest text",
+        )?;
+        Ok(elapsed)
+    })?;
+    command(c, &["eval", r#"(() => {
+        const def = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'innerText');
+        window.hrafnFixtureHistoryReads = 0;
+        Object.defineProperty(HTMLElement.prototype, 'innerText', {
+            configurable: true, set: def.set, get() {
+                if (this.hasAttribute('data-content-search-unit-key')) window.hrafnFixtureHistoryReads++;
+                return def.get.call(this);
+            }
+        });
+    })()"#])?;
+    command(c, &["--json", "chatgpt", "status"])?;
+    let (_, reads) = command(c, &["eval", "window.hrafnFixtureHistoryReads"])?;
+    println!("Message bodies read by a status check: {reads}");
     Ok(())
 }
 

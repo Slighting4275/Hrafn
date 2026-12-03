@@ -71,18 +71,8 @@ const CHATGPT_HOME: &str = "https://chatgpt.com/";
 const COMPOSER: &str = "#prompt-textarea, form [contenteditable='true'], form textarea";
 const LOOKS_LIKE_CHATGPT: &str = "document.querySelector('#prompt-textarea') && document.querySelector('button[aria-label*=\"ChatGPT model\" i], [data-testid=\"model-switcher-dropdown-button\"], [data-content-search-unit-key], [data-message-author-role]')";
 
-/// Messages in either markup ChatGPT has used: `data-message-author-role` (older)
-/// and `data-content-search-unit-key="<conversation>:<n>:<role>"` (late 2026).
-/// Screen-reader labels ("ChatGPT said:", "You said:") are removed.
-const CHATGPT_MESSAGES: &str = r#"(() => {
-  const strip = (t) => t.replace(/^\s*(ChatGPT|You)\s+said:\s*/i, '').trim();
-  const old = [...document.querySelectorAll('[data-message-author-role]')]
-    .map((m) => ({ role: m.getAttribute('data-message-author-role'), text: strip(m.innerText) }));
-  if (old.length) return old;
-  return [...document.querySelectorAll('[data-content-search-unit-key]')]
-    .map((m) => ({ role: (m.getAttribute('data-content-search-unit-key').split(':').pop() || ''), text: strip(m.innerText) }))
-    .filter((m) => m.role === 'user' || m.role === 'assistant');
-})()"#;
+/// Recognizes both supported message layouts and reads either the transcript or its latest answer.
+const CHATGPT_MESSAGES: &str = include_str!("sites/chatgpt_messages.js");
 
 /// Selectors for ChatGPT's controls. The page keeps hidden copies of some
 /// buttons, so only *visible* matches count.
@@ -91,14 +81,13 @@ const MODEL_BUTTONS: &str = "[data-testid=\"model-switcher-dropdown-button\"], b
 
 const CHATGPT_STATE: &str = r#"(() => {
   const visible = (sel) => [...document.querySelectorAll(sel)].find((e) => e.getClientRects().length > 0);
-  const msgs = (MESSAGES);
-  const answers = msgs.filter((m) => m.role === 'assistant');
+  const { assistantCount, last } = (MESSAGES)(false);
   const stop = visible(STOP);
   const model = visible(MODEL);
   const login = visible('[data-testid="login-button"], a[href*="/auth/login"]');
   return {
-    assistant_count: answers.length,
-    last: answers.length ? answers[answers.length - 1].text : '',
+    assistant_count: assistantCount,
+    last,
     generating: !!stop,
     model: model ? model.innerText.trim().split('\n')[0].trim() : '',
     logged_in: !login && !!document.querySelector('#prompt-textarea, form [contenteditable="true"], form textarea'),
@@ -209,7 +198,7 @@ pub fn chatgpt(rpc: Rpc, tab: Option<i64>, args: &[String], raw_json: bool) -> R
         }
         "read" => {
             if rest.iter().any(|a| a == "--all") {
-                let all = eval(rpc, Some(tab), CHATGPT_MESSAGES)?;
+                let all = eval(rpc, Some(tab), &format!("{CHATGPT_MESSAGES}(true)"))?;
                 if raw_json {
                     println!("{}", serde_json::to_string_pretty(&all).unwrap_or_default());
                 } else {

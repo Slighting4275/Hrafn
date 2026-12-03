@@ -1,10 +1,11 @@
 use serde_json::{Value, json};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 #[derive(Default)]
 pub(crate) struct NetworkLog {
     pub(crate) entries: VecDeque<Value>,
-    pending: HashSet<String>,
+    pending: HashMap<String, Option<String>>,
+    main_loader: Option<String>,
     last_activity: f64,
 }
 
@@ -13,8 +14,26 @@ impl NetworkLog {
         (self.pending.len(), self.last_activity)
     }
 
+    pub(crate) fn navigated(&mut self, loader: &str, time: f64) {
+        if loader.is_empty() || self.main_loader.as_deref() == Some(loader) {
+            return;
+        }
+        let Some(previous) = self.main_loader.replace(loader.to_owned()) else {
+            return;
+        };
+        // Chrome may omit the terminal event for requests abandoned during navigation.
+        // Keep requests from the new document that started before the frame committed.
+        let count = self.pending.len();
+        self.pending
+            .retain(|_, pending_loader| pending_loader.as_deref() != Some(previous.as_str()));
+        if self.pending.len() != count {
+            self.last_activity = time;
+        }
+    }
+
     pub(crate) fn reset_session(&mut self) {
         self.pending.clear();
+        self.main_loader = None;
         self.last_activity = 0.0;
     }
 
@@ -52,7 +71,8 @@ impl NetworkLog {
         {
             self.finish_pending(id, time);
         } else {
-            self.pending.insert(id.to_owned());
+            self.pending
+                .insert(id.to_owned(), event["loaderId"].as_str().map(str::to_owned));
             self.last_activity = time;
         }
     }
@@ -88,7 +108,7 @@ impl NetworkLog {
     }
 
     fn finish_pending(&mut self, id: &str, time: f64) {
-        if self.pending.remove(id) {
+        if self.pending.remove(id).is_some() {
             self.last_activity = time;
         }
     }
@@ -133,6 +153,35 @@ mod tests {
         log.finished(&json!({"requestId": "1"}), 4.0);
         assert_eq!(log.activity(), (0, 3.0));
         assert_eq!(log.entries[0]["failed"], "net::ERR_ABORTED");
+    }
+
+    #[test]
+    fn new_document_retires_unfinished_requests_from_the_previous_document() {
+        let mut log = NetworkLog::default();
+        log.navigated("old-loader", 1.0);
+        log.request(
+            &json!({
+                "requestId": "old-fetch", "loaderId": "old-loader",
+                "request": {"url": "http://127.0.0.1/api/data"},
+            }),
+            2.0,
+            10,
+        );
+        log.request(
+            &json!({
+                "requestId": "new-document", "loaderId": "new-loader",
+                "request": {"url": "http://127.0.0.1/new"},
+            }),
+            3.0,
+            10,
+        );
+        log.navigated("new-loader", 4.0);
+        assert_eq!(log.activity(), (1, 4.0));
+        assert_eq!(log.entries[0]["id"], "old-fetch");
+
+        log.finished(&json!({"requestId": "new-document"}), 5.0);
+        log.finished(&json!({"requestId": "old-fetch"}), 6.0);
+        assert_eq!(log.activity(), (0, 5.0));
     }
 
     #[test]

@@ -140,11 +140,11 @@ fn on_cdp_event(tab: i64, method: &str, p: Value) {
     let Ok(session) = browser_tab(tab) else {
         return;
     };
+    let t = now();
     if method == "Page.frameNavigated" && p["frame"].get("parentId").is_none() {
-        session.navigated(&p["frame"]["url"]);
+        session.navigated(&p["frame"]["url"], p["frame"]["loaderId"].as_str(), t);
         return;
     }
-    let t = now();
     session.data(|data| {
         let log = &mut data.log;
         let push = |q: &mut VecDeque<Value>, v: Value| {

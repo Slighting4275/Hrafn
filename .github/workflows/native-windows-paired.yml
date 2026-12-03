@@ -109,12 +109,12 @@ jobs:
             Write-Host "Testing $variant"
             cargo xtask bench --samples 6 2>&1 | Tee-Object -FilePath $log
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $match = Select-String -Path $log -Pattern '^Stream a fixture chat answer\s+([0-9.]+) ms'
+            $match = Select-String -Path $log -Pattern '^First streamed chat text\s+([0-9.]+) ms'
             if (!$match) { throw "Response measurement missing from $log" }
             $milliseconds = [double]$match.Matches[0].Groups[1].Value
             if ($variant -eq 'baseline') {
               $baseline = $milliseconds
-            } elseif ($milliseconds -gt 0.94 * $baseline) {
+            } elseif ($milliseconds -gt 0.85 * $baseline) {
               throw "Response median $milliseconds ms exceeded the budget set by the baseline of $baseline ms"
             }
           }

@@ -89,6 +89,36 @@ fn benchmark(c: &Ctx<'_>, site: &str, work: &Path, samples: usize) -> Result<(),
         Some("Hrafn test page"),
     )?;
 
+    measure("Detect a 55 ms DOM change", samples, |_| {
+        command(
+            c,
+            &[
+                "eval",
+                "document.querySelector('#bench-later')?.remove(); setTimeout(() => { const element = document.createElement('span'); element.id = 'bench-later'; document.body.append(element); }, 55)",
+            ],
+        )?;
+        let (elapsed, out) = command(c, &["wait-for", "#bench-later", "--timeout", "500"])?;
+        expect(out.contains("is there"), "the delayed element was found")?;
+        Ok(elapsed)
+    })?;
+    measure("Return a 35 ms timeout", samples, |_| {
+        let start = Instant::now();
+        let (ok, _, error) = c.h(&["wait-for", "#bench-absent", "--timeout", "35"]);
+        let elapsed = start.elapsed();
+        expect(
+            !ok && error.contains("timed out waiting for"),
+            "the absent element timed out",
+        )?;
+        Ok(elapsed)
+    })?;
+    measure("Confirm 65 ms of network quiet", samples, |sample| {
+        let request = format!("fetch('/api/data?bench={sample}').then(response => response.text())");
+        command(c, &["eval", &request])?;
+        let (elapsed, out) = command(c, &["wait-stable", "--ms", "65", "--timeout", "500"])?;
+        expect(out.contains("stable"), "the page stabilized")?;
+        Ok(elapsed)
+    })?;
+
     measure("Click a local button", samples, |_| {
         reset_output(c)?;
         let (elapsed, out) = command(c, &["click", "#go"])?;

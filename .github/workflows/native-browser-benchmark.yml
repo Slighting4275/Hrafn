@@ -2,6 +2,8 @@ name: Native browser benchmark
 
 on:
   workflow_dispatch:
+  push:
+    branches: [ci/native-speed-dec02]
 
 permissions:
   contents: read
@@ -13,13 +15,25 @@ env:
 
 jobs:
   linux:
-    name: Linux benchmark and Win64 package
+    name: Linux benchmark and Win64 package (${{ matrix.build }})
     runs-on: ubuntu-22.04
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [baseline, candidate]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Select the build, keeping the same benchmark fixture
+        if: matrix.build == 'baseline'
+        shell: bash
+        run: |
+          cp xtask/src/e2e/bench.rs "$RUNNER_TEMP/hrafn-bench.rs"
+          git switch --detach e898550d84fd9bd4d9d53782a8177e2610667724
+          cp "$RUNNER_TEMP/hrafn-bench.rs" xtask/src/e2e/bench.rs
       - name: Install pinned build tools
         shell: bash
         run: |
@@ -50,7 +64,7 @@ jobs:
           sha256sum target/hrafn-windows.zip
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: hrafn-win64-package
+          name: hrafn-win64-package-${{ matrix.build }}
           path: target/hrafn-windows.zip
           if-no-files-found: error
           retention-days: 2
@@ -68,24 +82,36 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: linux-benchmark
+          name: linux-benchmark-${{ matrix.build }}
           path: linux-benchmark.log
           if-no-files-found: ignore
           retention-days: 2
 
   windows:
-    name: Native Windows benchmark and browser tests
+    name: Native Windows benchmark and browser tests (${{ matrix.build }})
     needs: linux
     if: ${{ !cancelled() }}
     runs-on: windows-2025
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [baseline, candidate]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Select the build, keeping the same benchmark fixture
+        if: matrix.build == 'baseline'
+        shell: bash
+        run: |
+          cp xtask/src/e2e/bench.rs "$RUNNER_TEMP/hrafn-bench.rs"
+          git switch --detach e898550d84fd9bd4d9d53782a8177e2610667724
+          cp "$RUNNER_TEMP/hrafn-bench.rs" xtask/src/e2e/bench.rs
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: hrafn-win64-package
+          name: hrafn-win64-package-${{ matrix.build }}
           path: ${{ runner.temp }}\hrafn-package
       - name: Prepare the package and matching browser
         shell: pwsh
@@ -115,6 +141,7 @@ jobs:
           cargo xtask bench --samples 20 2>&1 | Tee-Object -FilePath windows-benchmark.log
           exit $LASTEXITCODE
       - name: Run the Windows browser regression suite
+        if: matrix.build == 'candidate'
         shell: pwsh
         run: |
           cargo xtask e2e 2>&1 | Tee-Object -FilePath windows-e2e.log
@@ -122,7 +149,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: windows-benchmark
+          name: windows-benchmark-${{ matrix.build }}
           path: |
             windows-benchmark.log
             windows-e2e.log

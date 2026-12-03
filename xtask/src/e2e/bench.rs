@@ -284,8 +284,10 @@ fn benchmark(c: &Ctx<'_>, site: &str, work: &Path, samples: usize) -> Result<(),
     })?;
 
     let expression = r#"Array.from({length: 12000}, (_, i) => ({i,role:"item",text:"Row " + i + " • name\nnext line",ids:[i,i+1]}))"#;
+    let mut reply_bytes = 0;
     measure("Copy a large browser reply", samples, |_| {
         let (elapsed, out) = command(c, &["--json", "eval", expression])?;
+        reply_bytes = out.len();
         let rows = parse(&out)?;
         expect(
             rows.as_array().is_some_and(|rows| rows.len() == 12000)
@@ -296,6 +298,7 @@ fn benchmark(c: &Ctx<'_>, site: &str, work: &Path, samples: usize) -> Result<(),
         )?;
         Ok(elapsed)
     })?;
+    println!("Large browser reply bytes: {reply_bytes}");
 
     let panel = r#"<section id="bench-panel" aria-label="Read panel"><h2>Read panel</h2><button id="bench-confirm">Confirm</button></section>"#;
     let sibling = "<section><h2>Unrelated heading</h2><button>Unrelated button</button><p>Unrelated description</p></section>";

@@ -266,7 +266,8 @@ stdin and prints only failed line numbers and a summary. Use it when plan
 arguments or results should stay out of terminal output.
 
 A *target* is a ref from `read` (`e12`) or a CSS selector. Run `read` again
-after navigation to get refs for the new page. Use `--json` for JSON output.
+after navigation to get refs for the new page. Use `--json` for machine-readable
+output. Browser results such as `hrafn --json eval` are written as compact JSON.
 
 ## Tests
 

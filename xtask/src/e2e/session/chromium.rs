@@ -66,12 +66,15 @@ impl<'a> BrowserSession<'a> {
         profile: &Path,
         ext: &Path,
     ) -> Result<(), String> {
-        crate::install_program(&crate::cli_binary(), &self.cli);
+        let package = host.filter(|path| path.is_dir());
+        let cli = package.map(|dir| dir.join("hrafn")).unwrap_or_else(crate::cli_binary);
+        crate::install_program(&cli, &self.cli);
         let local_host = self.path().join("hrafn-host");
         let host = match host {
-            Some(host) => host,
-            None => {
-                crate::install_program(&crate::host_binary(), &local_host);
+            Some(path) if package.is_none() => path,
+            _ => {
+                let built_host = package.map(|dir| dir.join("hrafn-host")).unwrap_or_else(crate::host_binary);
+                crate::install_program(&built_host, &local_host);
                 &local_host
             }
         };
@@ -97,7 +100,12 @@ impl<'a> BrowserSession<'a> {
             .map_err(|e| format!("register test host: {e}"))?;
         }
 
-        crate::package_extension(ext);
+        if let Some(package) = package {
+            crate::copy_extension(&package.join("extension"), ext)
+                .map_err(|error| error.to_string())?;
+        } else {
+            crate::package_extension(ext);
+        }
         Ok(())
     }
 

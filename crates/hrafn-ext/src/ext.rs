@@ -5,12 +5,14 @@ use crate::debugger::{BrowserDebugger, Recording, Tab, Tabs};
 use crate::navigation::{self, ObservedTab};
 use crate::page::{DEFAULT_MAX_CHARS, EXTENSION_FRAME_DENIED, NO_DEBUGGER, PAGE_FALLBACK_NOTICE, PageAdapter, arg, arg_str, bounded_text, js_str};
 use crate::{ax, keys};
+use futures_util::future::{Either, select};
 use hrafn_proto::Request;
 use hrafn_proto::command::TargetPoint;
 use js_sys::{Function, Reflect};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::pin::pin;
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -381,6 +383,68 @@ async fn resolve(tab: i64, target: &str) -> Result<i64, String> {
     let node = q["nodeId"].as_i64().filter(|n| *n != 0).ok_or_else(|| format!("nothing matches `{target}`"))?;
     let d = cdp(tab, "DOM.describeNode", json!({"nodeId": node})).await?;
     d["node"]["backendNodeId"].as_i64().ok_or_else(|| "element has no id".into())
+}
+
+const WHEEL_SCROLL_END: &str = r#"((direction, cleanupMs) => {
+  if (!('onscrollend' in document)) return null;
+  const start = window.scrollY;
+  return new Promise(resolve => {
+    let sawWheel = false;
+    const timer = setTimeout(() => finish(false), cleanupMs);
+    function finish(completed) {
+      clearTimeout(timer);
+      window.removeEventListener('wheel', onWheel, true);
+      document.removeEventListener('scrollend', onEnd);
+      resolve(completed);
+    }
+    function onWheel(event) {
+      if (event.isTrusted && event.deltaY * direction > 0) sawWheel = true;
+    }
+    function onEnd(event) {
+      if (sawWheel && event.isTrusted && (window.scrollY - start) * direction > 0) finish(true);
+    }
+    window.addEventListener('wheel', onWheel, {capture: true, passive: true});
+    document.addEventListener('scrollend', onEnd);
+  });
+})"#;
+
+async fn scroll_wheel(tab: i64, direction: &str) -> Result<(), String> {
+    const SETTLE_MS: i32 = 250;
+    let metrics = cdp(tab, "Page.getLayoutMetrics", json!({})).await?;
+    let width = metrics["cssLayoutViewport"]["clientWidth"].as_f64().unwrap_or(800.0);
+    let height = metrics["cssLayoutViewport"]["clientHeight"].as_f64().unwrap_or(600.0);
+    let sign = if direction == "up" { -1 } else { 1 };
+
+    // Arm the watcher before input so an immediate scrollend cannot be missed.
+    let watcher = cdp(tab, "Runtime.evaluate", json!({
+        "expression": format!("{WHEEL_SCROLL_END}({sign}, {})", 2 * SETTLE_MS),
+    })).await.ok();
+    let promise = watcher.as_ref().and_then(|watch| watch["result"]["objectId"].as_str());
+    let wheel = cdp(tab, "Input.dispatchMouseEvent", json!({
+        "type": "mouseWheel", "x": width / 2.0, "y": height / 2.0,
+        "deltaX": 0, "deltaY": f64::from(sign) * 0.8 * height,
+    })).await;
+
+    if let Some(id) = promise {
+        if wheel.is_ok() {
+            let completion = pin!(cdp_raw(tab, "Runtime.awaitPromise", json!({
+                "promiseObjectId": id, "returnByValue": true,
+            })));
+            // Keep the deadline in the extension even if page timers are throttled.
+            match select(completion, pin!(sleep(SETTLE_MS))).await {
+                Either::Left((result, deadline))
+                    if !result.as_ref().is_ok_and(|reply| reply["result"]["value"] == true) =>
+                {
+                    deadline.await;
+                }
+                _ => {}
+            }
+        }
+        let _ = cdp_raw(tab, "Runtime.releaseObject", json!({"objectId": id})).await;
+    } else if wheel.is_ok() {
+        sleep(SETTLE_MS).await;
+    }
+    wheel.map(|_| ())
 }
 
 async fn object_id(tab: i64, backend: i64) -> Result<String, String> {
@@ -867,11 +931,9 @@ async fn debugger_page_command(r: &Request, tab: i64) -> Result<Value, String> {
                 "top" => eval(tab, "window.scrollTo(0,0)").await?,
                 "bottom" => eval(tab, "window.scrollTo(0,(document.scrollingElement||document.body).scrollHeight)").await?,
                 _ => {
-                    let m = cdp(tab, "Page.getLayoutMetrics", json!({})).await?;
-                    let w = m["cssLayoutViewport"]["clientWidth"].as_f64().unwrap_or(800.0);
-                    let h = m["cssLayoutViewport"]["clientHeight"].as_f64().unwrap_or(600.0);
-                    let dy = if dir == "up" { -0.8 * h } else { 0.8 * h };
-                    cdp(tab, "Input.dispatchMouseEvent", json!({"type": "mouseWheel", "x": w / 2.0, "y": h / 2.0, "deltaX": 0, "deltaY": dy})).await?
+                    scroll_wheel(tab, dir).await?;
+                    let y = eval(tab, "Math.round(window.scrollY)").await?;
+                    return Ok(json!(format!("scrolled {dir} (y={y})")));
                 }
             };
             let settle_until = now() + 250.0;

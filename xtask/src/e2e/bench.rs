@@ -144,6 +144,48 @@ fn benchmark(c: &Ctx<'_>, site: &str, work: &Path, samples: usize) -> Result<(),
         Ok(elapsed)
     })?;
 
+    measure("Scroll a page with the wheel", samples, |sample| {
+        let (direction, offset, change) = if sample % 2 == 0 {
+            ("down", "0", ">")
+        } else {
+            ("up", "document.scrollingElement.scrollHeight", "<")
+        };
+        let reset_scroll = format!(
+            "window.scrollTo(0, {offset}); new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))"
+        );
+        command(c, &["eval", &reset_scroll])?;
+        command(
+            c,
+            &[
+                "eval",
+                "window.wheelStart = window.scrollY; window.wheelEnd = null; document.addEventListener('scrollend', () => { window.wheelEnd = window.scrollY }, {once: true})",
+            ],
+        )?;
+        let (elapsed, out) = command(c, &["scroll", direction])?;
+        let check = format!(
+            "window.wheelEnd === window.scrollY && window.scrollY {change} window.wheelStart ? Math.round(window.scrollY) : null"
+        );
+        let (_, offset) = command(c, &["eval", &check])?;
+        expect(
+            offset.parse::<u64>().is_ok() && out == format!("scrolled {direction} (y={offset})"),
+            "the wheel moved in the requested direction and reported the final position",
+        )?;
+        Ok(elapsed)
+    })?;
+    command(c, &["scroll", "top"])?;
+    command(
+        c,
+        &[
+            "eval",
+            "window.addEventListener('wheel', event => event.preventDefault(), {once: true, passive: false})",
+        ],
+    )?;
+    let (_, out) = command(c, &["scroll", "down"])?;
+    expect(
+        out == "scrolled down (y=0)",
+        "a canceled wheel event leaves the page in place",
+    )?;
+
     let plan = work.join("bench.plan");
     std::fs::write(&plan, "click #go\n").map_err(|e| format!("write fixture plan: {e}"))?;
     let plan = plan.to_str().ok_or("fixture plan path is not UTF-8")?;

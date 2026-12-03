@@ -4,6 +4,18 @@ This log covers Hrafn's `main` branch from its first commits through the latest
 published update. Build numbers identify [GitHub Releases][releases]. Release
 dates are in UTC. Earlier entries describe source history.
 
+## [Build 10][build-10] · 2026-12-03
+
+- Chromium forwards structured `eval` results directly through the native
+  messaging port, removing a JSON parse and rebuild through WebAssembly.
+- In 12 paired samples on each GitHub runner, the median for a 12,000-row
+  reply fell from 247.0 to 222.6 ms on Linux and from 263.0 to 236.5 ms on
+  Windows.
+- Both platforms passed all 231 browser regression checks, including nested
+  values, promise results, and Unicode edge cases. The release workflow also
+  passed the Windows scheduled-updater test.
+  [Native benchmark results][bench-10] · [Release checks][checks-10]
+
 ## [Build 9][build-9] · 2026-12-03
 
 - `wait-stable` rechecks the page as soon as the last pending request finishes
@@ -154,6 +166,7 @@ a release.
   and renderer inputs and a host test for concurrent clients.
 
 [releases]: https://github.com/Slighting4275/Hrafn/releases
+[build-10]: https://github.com/Slighting4275/Hrafn/releases/tag/main-10-0b57a436e6a7e0b628efce987ebd44ed66c6c22a
 [build-9]: https://github.com/Slighting4275/Hrafn/releases/tag/main-9-c6a631eb44b60989d7273ac2d7bc721fd142e4f6
 [build-8]: https://github.com/Slighting4275/Hrafn/releases/tag/main-8-310812704c991735f3c11b76d0958636585aad00
 [build-7]: https://github.com/Slighting4275/Hrafn/releases/tag/main-7-ea8f153335068fbb79f823a82b7fd711bca5d5d9
@@ -162,6 +175,8 @@ a release.
 [build-4]: https://github.com/Slighting4275/Hrafn/releases/tag/main-4-e898550d84fd9bd4d9d53782a8177e2610667724
 [build-3]: https://github.com/Slighting4275/Hrafn/releases/tag/main-3-96527982de98c789cd128ac31142637b8b39afaf
 [build-2]: https://github.com/Slighting4275/Hrafn/releases/tag/main-2-90b2e769a4943f76dfa4bc532d3c62e2d2227d65
+[bench-10]: https://github.com/Slighting4275/Hrafn/actions/runs/47050468376
+[checks-10]: https://github.com/Slighting4275/Hrafn/actions/runs/47052634163
 [bench-9]: https://github.com/Slighting4275/Hrafn/actions/runs/47046968057
 [checks-9]: https://github.com/Slighting4275/Hrafn/actions/runs/47048395526
 [bench-linux]: https://github.com/Slighting4275/Hrafn/actions/runs/47037538108/job/144020081819

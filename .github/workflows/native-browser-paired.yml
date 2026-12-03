@@ -95,7 +95,7 @@ jobs:
       - name: Compare both Linux packages on the same runner
         shell: bash
         run: |
-          for variant in candidate baseline; do
+          for variant in baseline candidate; do
             echo "Testing $variant"
             HRAFN_TEST_PACKAGE="$RUNNER_TEMP/hrafn-$variant/hrafn" \
               cargo xtask bench --samples 12 2>&1 | tee "$variant-benchmark.log"
@@ -154,7 +154,7 @@ jobs:
       - name: Compare both Windows packages on the same runner
         shell: pwsh
         run: |
-          foreach ($variant in @('candidate', 'baseline')) {
+          foreach ($variant in @('baseline', 'candidate')) {
             $env:HRAFN_TEST_PACKAGE = Join-Path $env:RUNNER_TEMP "hrafn-$variant/hrafn"
             & (Join-Path $env:HRAFN_TEST_PACKAGE 'hrafn.exe') setup --install-only
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -163,10 +163,7 @@ jobs:
             cargo xtask bench --samples 12 2>&1 | Tee-Object -FilePath $log
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          $candidate = Join-Path $env:RUNNER_TEMP "hrafn-candidate/hrafn"
-          & (Join-Path $candidate "hrafn.exe") setup --install-only
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "HRAFN_TEST_PACKAGE=$candidate" >> $env:GITHUB_ENV
+          "HRAFN_TEST_PACKAGE=$env:HRAFN_TEST_PACKAGE" >> $env:GITHUB_ENV
       - name: Run native Windows workspace tests
         shell: pwsh
         run: |

@@ -296,6 +296,14 @@ impl BrowserDebugger for ChromeDebugger {
             "sendCommand",
             vec![to_js(&json!({"tabId": self.0})), method.into(), to_js(&params)],
         ).await.map_err(|error| format!("{method}: {error}"))?;
+        // A single JSON transfer avoids a Wasm boundary call for each field of a large tree.
+        if matches!(method, "Accessibility.getFullAXTree" | "Accessibility.queryAXTree")
+            && let Ok(json) = js_sys::JSON::stringify(&reply)
+            && let Some(encoded) = json.as_string()
+            && let Ok(tree) = serde_json::from_str(&encoded)
+        {
+            return Ok(tree);
+        }
         Ok(from_js(reply))
     }
 
@@ -363,9 +371,21 @@ async fn read_tree(tab: i64, root: Option<i64>, max: usize) -> Result<ax::Render
     let state = browser_tab(tab)?;
     state.attach(&ChromeDebugger(tab)).await?;
     let document = state.document();
-    let r = cdp(tab, "Accessibility.getFullAXTree", json!({})).await?;
-    let nodes = r["nodes"].as_array().cloned().unwrap_or_default();
-    let rendered = ax::render(&nodes, root, max);
+    let scoped = match root {
+        Some(backend) => cdp(tab, "Accessibility.queryAXTree", json!({
+            "backendNodeId": backend,
+        })).await.ok(),
+        None => None,
+    };
+    let reply = match scoped {
+        Some(reply) if reply["nodes"].as_array().is_some_and(|nodes| {
+            nodes.iter().any(|node| node["backendDOMNodeId"].as_i64() == root)
+        }) => reply,
+        // Older Chromium builds and nodes outside the accessibility tree can reject the query.
+        _ => cdp(tab, "Accessibility.getFullAXTree", json!({})).await?,
+    };
+    let nodes = reply["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let rendered = ax::render(nodes, root, max);
     state.set_refs(document, rendered.refs.clone())?;
     Ok(rendered)
 }

@@ -1,0 +1,152 @@
+# Changelog
+
+This log covers Hrafn's `main` branch from its first commits through the latest
+published update. Build numbers identify [GitHub Releases][releases]. Release
+dates are in UTC. Earlier entries describe source history.
+
+## [Build 8][build-8] · 2026-12-03
+
+- ChatGPT sends a prompt as soon as its visible Send control is enabled. It
+  waits for a slow control, retains the Enter fallback for layouts without a
+  Send button, and reports a disabled control without retrying the submission.
+- Accessibility reads copy only the Chrome DevTools fields the renderer uses.
+  The extension also skips decoding unused debugger events and reuses
+  structured evaluation results without deep-copying them.
+- Browser regressions verify that a delayed Send control submits exactly once
+  and that scoped accessibility reads retain names, values, and element refs.
+
+Released build 7 and the build 8 candidate ran on the same GitHub runner within
+each platform, using the same Chrome version and 12 verified samples per
+workload. Chat timings use a local fixture.
+
+| Median CLI round trip | Linux, build 7 → 8 | Windows, build 7 → 8 |
+| --- | ---: | ---: |
+| First streamed chat text | 418 → 172 ms | 427 → 186 ms |
+| Complete streamed chat answer | 2,130 → 1,883 ms | 2,142 → 1,900 ms |
+| Full accessibility tree | 200 → 194 ms | 193 → 186 ms |
+| Large browser reply | 214 → 208 ms | 196 → 187 ms |
+
+Both platforms passed 229 browser regression checks. [Linux results][bench-linux]
+and [Windows results][bench-windows].
+
+## [Build 7][build-7] · 2026-12-03
+
+- Large browser results cross the WebAssembly bridge in bulk. The native host
+  relays validated JSON results directly and compacts multiline results when
+  needed for framing.
+- Regression tests cover routing replies to concurrent clients, multiline
+  framing, and a 12,000-row response containing Unicode and line breaks.
+
+## [Build 6][build-6] · 2026-12-03
+
+- Replay, site commands, and OCR reuse one native connection within a CLI
+  invocation. A failed exchange drops the connection without resending the
+  current command. Later commands can reconnect.
+- The browser benchmark checks that 100 replay commands execute in order and
+  exactly once.
+
+## [Build 5][build-5] · 2026-12-03
+
+- Navigation and page waits poll sooner for quick updates and honor short
+  timeouts more closely. Opening a web URL waits for the destination to replace
+  the initial `about:blank` page. Requests abandoned by a previous navigation
+  stop blocking `wait-stable` while remaining in the network log.
+- Wheel scrolling returns after the browser reaches its final position, with a
+  bounded fallback for canceled input and browsers without `scrollend`.
+- Scoped accessibility reads query the requested subtree first, with a
+  full-tree fallback. Accessibility diffs use indexed line lookups while
+  preserving output order and reference handling.
+- ChatGPT streaming polls more frequently at the start. Status and streaming
+  read the newest assistant message without extracting the whole transcript.
+  `chatgpt read --all` still returns the full transcript.
+- Release rebuilds use Thin LTO and parallel code generation. Windows-only
+  packaging builds the extension and Win64 binaries without a Linux CLI build.
+
+## [Build 4][build-4] · 2026-12-03
+
+- Manual reinstall rolls back package files and updater records together when
+  installation fails.
+
+## [Build 3][build-3] · 2026-12-02
+
+- Manual setup and automatic updates share package layout and rollback logic.
+  The updater writes its pending and installed records under the package lock
+  so concurrent installs cannot leave the files and records out of sync.
+- CLI and replay share command parsing and replay behavior. Page command
+  capabilities and click recovery follow the same policy on each path.
+- Chromium and Firefox fixtures share browser lifecycle management, with
+  isolated profiles and consistent cleanup.
+
+## [Build 2][build-2] · 2026-12-02
+
+- Added Windows x64 support with a per-user ZIP installer, native host
+  registration, and user-restricted named pipes. Pipe operations have bounded
+  timeouts and verify the server account before sending requests.
+- Added Edge, Chromium, Vivaldi, Opera, Firefox, and LibreWolf alongside Brave
+  and Chrome. Firefox and LibreWolf use page scripts for supported commands.
+- Added `hrafn setup` to guide add-on loading and `open --background` to make a
+  new tab Hrafn's target while leaving browser focus where it is.
+- Added `hrafn update` for Linux x86-64 and Windows x64. GitHub publishes ZIPs
+  and a SHA-256 update manifest after validation. A systemd user timer or a
+  per-user Windows Scheduled Task checks for updates every 15 minutes. Failed
+  installations can resume from the staged package.
+- Windows task registration writes its XML in UTF-16. GitHub checks that the
+  real scheduled task installs a staged package under the expected user.
+- Added native Linux and Windows browser benchmarks, Firefox-family browser
+  fixtures, and GitLab checks for Rust, WebAssembly, and Windows compilation.
+  Corrected drag input to approach the source before pressing the button.
+
+Build 2 was the first published update. The build 1 workflow did not publish
+a release.
+
+## Before the first published update
+
+### 2026-11-30
+
+- Made tab navigation and debugger reconnection track the current tab,
+  document, and native port. Stale replies and reconnect timers can no longer
+  affect a replacement connection. Accessibility refs are reset on navigation.
+- Preserved request overrides and added headers through debugger reattachment.
+  Improved ChatGPT answer tracking so it can distinguish a new answer from the
+  previous one and finish after the latest text settles.
+- Added repeatable CLI benchmarks against a local site. Isolated headless
+  browser runs so overlapping fixtures keep their own profiles and add-on files.
+
+### 2026-11-21 to 2026-11-22
+
+- Added main-page CSS selector controls and text reads for Chromium tabs where
+  another extension's frame prevents debugger access. The fallback checks the
+  document before acting and waits for the DOM to settle between replay steps.
+- Confirmed interrupted clicks through a matching browser event when possible
+  and surfaced an uncertain result without retrying the action.
+- Improved replay target tracking and preserved accepted quote syntax. Improved
+  network waits around redirects, extension resources, and open event streams.
+- Tightened site matching, command argument validation, and native-host framing
+  and disconnect handling.
+
+### 2026-11-19
+
+- Introduced the Rust CLI and native host, with a Rust/WebAssembly extension for
+  Brave and Chrome on Linux. The initial commands covered tabs, navigation,
+  accessibility refs and page text, input, screenshots, JavaScript evaluation,
+  console and network logs, and cookies. The native host supported Firejail.
+- Added recording and replay, double and right clicks, coordinate clicks,
+  dragging, condition waits, accessibility diffs, CSS injection, extra request
+  headers, response overrides, response bodies, and server-sent event logs.
+- Added local OCR, file uploads, and adapters for ChatGPT, LinkedIn, and Google
+  Docs, Sheets, and Slides. Refreshed selectors for ChatGPT and LinkedIn layouts.
+- Improved debugger attachment during cross-site navigation. Hid redundant
+  inline text boxes, bounded accessibility tree traversal, and preserved
+  multiline input in recordings. Added randomized tests for command, protocol,
+  and renderer inputs and a host test for concurrent clients.
+
+[releases]: https://github.com/Slighting4275/Hrafn/releases
+[build-8]: https://github.com/Slighting4275/Hrafn/releases/tag/main-8-310812704c991735f3c11b76d0958636585aad00
+[build-7]: https://github.com/Slighting4275/Hrafn/releases/tag/main-7-ea8f153335068fbb79f823a82b7fd711bca5d5d9
+[build-6]: https://github.com/Slighting4275/Hrafn/releases/tag/main-6-ceeb426bb02f2cefde30bea93a33e432a612148c
+[build-5]: https://github.com/Slighting4275/Hrafn/releases/tag/main-5-d2144c7b33ea49882c23271ddd0f727f9d1062a0
+[build-4]: https://github.com/Slighting4275/Hrafn/releases/tag/main-4-e898550d84fd9bd4d9d53782a8177e2610667724
+[build-3]: https://github.com/Slighting4275/Hrafn/releases/tag/main-3-96527982de98c789cd128ac31142637b8b39afaf
+[build-2]: https://github.com/Slighting4275/Hrafn/releases/tag/main-2-90b2e769a4943f76dfa4bc532d3c62e2d2227d65
+[bench-linux]: https://github.com/Slighting4275/Hrafn/actions/runs/47037538108/job/144020081819
+[bench-windows]: https://github.com/Slighting4275/Hrafn/actions/runs/47038873392/job/144021881217

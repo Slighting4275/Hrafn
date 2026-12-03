@@ -1,17 +1,18 @@
 # Hrafn
 
 Drive your real browser from the terminal: open pages, read them, click, type,
-take screenshots, and watch console and network activity. Hrafn uses your own
-browser profile and keeps browser data on your computer.
+take screenshots, and watch console and network activity. Hrafn uses your
+existing browser profile and sends commands through a local native host.
 
-Runs on Linux and Windows, with Brave, Chrome, Chromium, Edge, Vivaldi, Opera,
-Firefox and LibreWolf. Chromium-family browsers get every command; Firefox and
-LibreWolf get the commands page scripts can do (see
-[Firefox and LibreWolf](#firefox-and-librewolf)).
+Hrafn runs on Linux and Windows. Brave, Chrome, Chromium, Edge, Vivaldi, and
+Opera support the full command set. Firefox and LibreWolf support the
+[page-script commands](#firefox-and-librewolf).
 
 The command line tool and native host are Rust binaries. The browser extension
 runs Rust compiled to WebAssembly. JavaScript starts the extension and runs
 the recorder and basic page actions in the browser.
+
+[Install](#build-and-install) · [Commands](#commands) · [Release downloads][releases] · [Changelog](CHANGELOG.md)
 
 ## How it works
 
@@ -42,9 +43,10 @@ browser click in the main page. An unconfirmed click should be checked before
 repeating the command.
 
 `wait-stable` waits for the document to finish loading and for page requests to
-go quiet. Browser-extension resources and open event streams remain visible in
-the network log. Use `wait-for` with destination text or a selector when a click
-starts a navigation or schedules an update.
+go quiet. Requests abandoned during navigation, browser-extension resources,
+and event streams that have finished their handshake do not extend the wait.
+They still appear in the network log. Use `wait-for` with destination text or
+a selector when a click starts a navigation or schedules an update.
 
 ### Sandboxed browsers (firejail)
 
@@ -59,8 +61,10 @@ changed.
 
 ## Build and install
 
-Needs Rust with the `wasm32-unknown-unknown` target and `wasm-bindgen-cli`
-(same version as the `wasm-bindgen` crate, 0.2.130).
+### Linux
+
+From the source checkout, install the Rust WebAssembly target and the matching
+`wasm-bindgen-cli` version, then build and install Hrafn.
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -68,18 +72,38 @@ cargo install wasm-bindgen-cli --version 0.2.130 --locked
 cargo xtask install
 ```
 
-`install` builds everything, puts `hrafn` in `~/.local/bin`, registers the native
-host with every installed browser, copies the extension to
-`~/Downloads/Hrafn-Extension` (Firefox: `Hrafn-Extension-Firefox` and
-`Hrafn-Extension-Firefox.xpi`) and prints the one `sudo` command for the system
-host. Then it runs `hrafn setup`.
+The installer puts `hrafn` in `~/.local/bin`, registers the native host with
+each browser whose configuration directory exists, and copies the add-ons to
+`~/Downloads`. The Chromium folder is `Hrafn-Extension`. The Firefox-family
+packages are `Hrafn-Extension-Firefox` and `Hrafn-Extension-Firefox.xpi`.
+
+If the installer prints a `sudo install` command for the system host, run it,
+then run `hrafn setup`. If the system host is already current, the installer
+opens setup for you. Use `cargo xtask install --no-setup` to build and register
+the package without opening a browser.
+
+### Windows
+
+Extract the [Windows ZIP][windows-download] and double-click `setup.cmd`. Setup
+runs as your regular user. It installs Hrafn in `%LOCALAPPDATA%\Programs\hrafn`,
+registers the native host under `HKEY_CURRENT_USER`, adds Hrafn to your user
+PATH, and guides you through loading the extension.
+
+Run `hrafn.exe setup --install-only` for Windows installation and host
+registration without opening a browser.
+
+To build the Windows package from Linux, install [Zig](https://ziglang.org)
+and the WebAssembly tools above, then run the following from the checkout.
+
+```sh
+rustup target add x86_64-pc-windows-gnu
+cargo xtask windows    # writes target/hrafn-windows.zip
+```
 
 ### Loading the extension: `hrafn setup`
 
-Browsers only install extensions from their stores by themselves, so loading
-Hrafn takes a few clicks. `hrafn setup` opens your browser's extensions page (and
-the extension folder), prints exactly what to click, and waits until the browser
-connects:
+`hrafn setup` opens your browser's extensions page, prints the loading steps,
+and waits for the browser to connect.
 
 ```sh
 hrafn setup            # the first installed browser
@@ -94,26 +118,13 @@ hrafn setup --no-open --no-wait   # just print the steps
   in `Hrafn-Extension-Firefox`. Firefox keeps only Mozilla-signed add-ons, so this
   lasts until Firefox closes (ESR, Developer Edition and Nightly can keep it, like LibreWolf).
 
-Check the install any time with `hrafn doctor`.
-
-### Windows
-
-Build the Windows release on Linux (needs [zig](https://ziglang.org) and
-`rustup target add x86_64-pc-windows-gnu`):
+Once connected, check the connection and try reading a page.
 
 ```sh
-cargo xtask windows    # -> target/hrafn-windows.zip
+hrafn doctor
+hrafn open https://example.com
+hrafn read --text-only
 ```
-
-People unzip it and double-click `setup.cmd` (no administrator rights needed).
-`hrafn setup` copies Hrafn to `%LOCALAPPDATA%\Programs\hrafn`, registers it with
-every browser under `HKEY_CURRENT_USER`, adds it to PATH, and then walks through
-loading the extension as above. Windows has no browser sandbox like firejail, so
-there is no root step.
-
-Run `hrafn.exe setup --install-only` to install and register the host without
-opening a browser. The combination `--no-open --no-wait` prints the steps
-without installing, querying a browser, or waiting.
 
 ### Automatic updates
 
@@ -123,23 +134,24 @@ uses a systemd user timer on x86-64 Linux and a per-user Scheduled Task on
 64-bit Windows. You can use `hrafn update now` on Linux without systemd.
 
 ```sh
+hrafn update enable    # enable the 15-minute update schedule
 hrafn update status    # show the installed commit build and last result
 hrafn update check     # look for a new build
 hrafn update now       # install the latest build now
 hrafn update disable   # turn off background checks
 ```
 
-Each push to GitHub `main` runs the tests and builds both packages. A successful
-run publishes them to [Hrafn Releases](https://github.com/Slighting4275/Hrafn/releases).
+The GitHub `main` workflow builds and tests the packages before publishing
+`hrafn-linux-x64.zip`, `hrafn-windows.zip`, and `hrafn-update.json` together.
 Updates follow the latest successful build even when the app version stays the
 same. Hrafn checks the package's SHA-256 and retries interrupted installations.
-Normal browser commands never wait for an update check.
+Normal browser commands never wait for an update check. [Release downloads][releases]
 
 On Windows, the CLI, native host, and extension packages update in the user
 install. If Windows holds a file open, the updater retries at the next check.
 On Linux, the CLI and extension packages update in your home directory.
-`hrafn update status` shows the `sudo install` command when a new host is staged
-for `/usr/local/libexec/hrafn/hrafn-host`.
+When `hrafn update status` reports a staged host, run the `sudo install` command
+it prints and restart the browser to start the new system host.
 
 Restart the browser or reload the unpacked extension to pick up new extension
 files. Firefox temporary add-ons can be reloaded in `about:debugging`. If you
@@ -163,7 +175,7 @@ its own button.
 ```
 hrafn status | tabs | open <url> [--background] | navigate <url> | back | forward | reload
 hrafn tab new [url] [--background] | tab switch <id> | tab close [id]
-hrafn read [ref] [--tree-only|--text-only] [--max-chars N] | tree | text | diff
+hrafn read [target] [--tree-only|--text-only] [--max-chars N] | tree | text | diff
 hrafn find <words> [--role ROLE] | html <target>
 hrafn click <target> [--double|--triple|--right] | click --at X,Y
 hrafn dblclick|rightclick|hover|focus <target> | drag <from> <to> [--steps N]
@@ -173,7 +185,8 @@ hrafn keys <combo> | scroll <up|down|top|bottom>
 hrafn wait <ms> | wait-stable [--ms N] [--timeout N]
 hrafn wait-for <selector> | wait-for --text TEXT  [--gone] [--timeout MS]
 hrafn screenshot [file.png] [--full] | eval <javascript>
-hrafn record start | record stop [plan-file] | record status | run <plan-file|->
+hrafn record start | record stop [plan-file] | record status
+hrafn run <plan-file|-> [--keep-going] [--quiet]
 hrafn console [--limit N] [--clear] | sse [--filter TEXT] | sse clear
 hrafn net log [--filter TEXT] [--limit N] | net body <id> [--out FILE] | net clear
 hrafn headers [list] | headers add <name> <value> | headers remove <name> | headers clear
@@ -185,6 +198,13 @@ hrafn ocr --find TEXT | ocr --click TEXT
 hrafn cookies <domain> | cookies set '<json>' | cookies delete <url> <name>
 hrafn detach | doctor | help
 ```
+
+`open --background` leaves the visible tab and window focus in place. Hrafn
+uses the new tab as its target for subsequent commands. Use `hrafn tabs` to
+see the current target or `--tab ID` to select a tab for one command.
+
+On Chromium, `hrafn read main --tree-only` reads the accessibility subtree
+matching the `main` selector. Use `--max-chars` to adjust the output limit.
 
 ### Sites: ChatGPT, LinkedIn, Google Docs
 
@@ -201,9 +221,10 @@ hrafn gdocs info | text | export <format> <file> | insert <text> [--end]
 hrafn gdocs slides | slide <n> | notes
 ```
 
-- `chatgpt send` types the prompt, submits it and waits until the answer has
-  finished and stopped changing (`--stream` prints it as it arrives; `-` reads
-  the prompt from stdin).
+- `chatgpt send` types the prompt, submits when the Send control is enabled,
+  and waits for the answer to settle. Layouts without a Send control use Enter.
+  `--stream` prints text as it arrives. Use `-` to read the prompt from stdin
+  and `chatgpt read --all` to read the full transcript.
 - `linkedin` reads the page you have open (or opens the URL you give). It never
   opens LinkedIn on its own. Automated use can break LinkedIn's terms; keep it to
   pages you would read anyway. `attendees` stops at 100 people unless `--max`.
@@ -217,9 +238,11 @@ hrafn gdocs slides | slide <n> | notes
 `hrafn ocr` reads the text that is actually drawn on screen, including text
 inside images and canvas apps where the page has no readable text. It uses
 [ocrs](https://github.com/robertknight/ocrs), a pure-Rust OCR engine, so nothing
-leaves your computer. The two model files (about 12 MB) are downloaded once from
-the ocrs project into `~/.local/share/hrafn/models` and checked against pinned
-SHA-256 hashes; a damaged file is downloaded again.
+leaves your computer during recognition. Hrafn downloads two model files
+(about 12 MB) from the ocrs project and verifies their pinned SHA-256 hashes.
+The cache is `$XDG_DATA_HOME/hrafn/models` on Linux, with
+`~/.local/share/hrafn/models` as the default, and `%LOCALAPPDATA%\hrafn\models`
+on Windows. Hrafn downloads a model again if its hash fails verification.
 
 `--boxes` prints each line with its centre as `X,Y` (viewport coordinates, the
 same ones `click --at` takes). `--find TEXT` prints where TEXT is, and
@@ -242,9 +265,8 @@ and `'tain't` are literal. `hrafn run - --quiet` reads a plan from
 stdin and prints only failed line numbers and a summary. Use it when plan
 arguments or results should stay out of terminal output.
 
-A *target* is a ref from `read` (`e12`) or a CSS selector. Refs reset when the
-page changes; run `read` again. Add `--tab ID` to act on a specific tab and
-`--json` for raw output.
+A *target* is a ref from `read` (`e12`) or a CSS selector. Run `read` again
+after navigation to get refs for the new page. Use `--json` for JSON output.
 
 ## Tests
 
@@ -283,7 +305,8 @@ in GitHub Actions, choose **Run workflow**, and select the branch to test.
 The hosted runners use the same pinned Chrome for Testing version and the
 same fixtures. The workflow builds the Win64 ZIP, runs both benchmarks, and
 runs the browser regression suite on Windows. Check the job logs for timings,
-runner CPU models, and test results.
+runner CPU models, and test results. The [changelog](CHANGELOG.md)
+records the paired Linux and Windows timings and links to the regression runs.
 
 ### Running browser fixtures locally
 
@@ -325,3 +348,6 @@ defaults to five.
 ## License
 
 MIT
+
+[releases]: https://github.com/Slighting4275/Hrafn/releases
+[windows-download]: https://github.com/Slighting4275/Hrafn/releases/latest/download/hrafn-windows.zip

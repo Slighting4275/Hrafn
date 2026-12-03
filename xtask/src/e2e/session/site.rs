@@ -71,19 +71,20 @@ pub(super) fn serve_chromium(server: &Server) {
                         .unwrap(),
                 )
             };
-            if matches!(path, "/held-events" | "/held-response") {
-                let (mime, first, last) = if path == "/held-events" {
-                    ("text/event-stream", "data: ready\n\n", "data: done\n\n")
-                } else {
-                    ("text/plain", "ready", "done")
-                };
+            let held = match path {
+                "/held-events" => Some(("text/event-stream", "data: ready\n\n", "data: done\n\n", Duration::from_secs(5))),
+                "/held-response" => Some(("text/plain", "ready", "done", Duration::from_secs(5))),
+                "/bench/settle" => Some(("text/plain", "r", "eady", Duration::from_millis(45))),
+                _ => None,
+            };
+            if let Some((mime, first, last, delay)) = held {
                 let (stop, stopped) = mpsc::channel::<()>();
                 let reply = scope.spawn(move || {
                     let mut writer = req.into_writer();
                     let length = first.len() + last.len();
-                    if write!(writer, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {length}\r\n\r\n{first}")
+                    if write!(writer, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {length}\r\n\r\n{first}")
                         .and_then(|_| writer.flush()).is_ok()
-                        && stopped.recv_timeout(Duration::from_secs(5)) == Err(mpsc::RecvTimeoutError::Timeout)
+                        && stopped.recv_timeout(delay) == Err(mpsc::RecvTimeoutError::Timeout)
                     {
                         let _ = writer.write_all(last.as_bytes());
                     }

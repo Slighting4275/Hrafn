@@ -3,6 +3,7 @@
 use crate::http::{Command, HttpSettings};
 use crate::network::NetworkLog;
 use crate::page;
+use futures_channel::oneshot;
 use futures_util::lock::Mutex;
 use hrafn_proto::Request;
 use serde_json::{Value, json};
@@ -43,6 +44,7 @@ pub(crate) struct Tab {
     http: HttpSettings,
     transition: Mutex<()>,
     load_revision: Cell<u64>,
+    readiness_waiters: RefCell<Vec<oneshot::Sender<()>>>,
     phase: Cell<Phase>,
     session: Cell<u64>,
     closed: Cell<bool>,
@@ -111,12 +113,38 @@ impl Tab {
         self.load_revision.get()
     }
 
+    pub(crate) fn readiness_notification(&self) -> oneshot::Receiver<()> {
+        let (sender, receiver) = oneshot::channel();
+        let mut waiters = self.readiness_waiters.borrow_mut();
+        waiters.retain(|waiter| !waiter.is_canceled());
+        waiters.push(sender);
+        receiver
+    }
+
+    pub(crate) fn signal_readiness(&self) {
+        for waiter in self.readiness_waiters.take() {
+            let _ = waiter.send(());
+        }
+    }
+
+    pub(crate) fn update_network(&self, update: impl FnOnce(&mut NetworkLog)) {
+        let became_idle = self.data(|data| {
+            let net = &mut data.log.net;
+            let was_busy = net.activity().0 > 0;
+            update(net);
+            was_busy && net.activity().0 == 0
+        });
+        if became_idle {
+            self.signal_readiness();
+        }
+    }
+
     pub(crate) fn navigated(&self, url: &Value, loader: Option<&str>, time: f64) {
+        if let Some(loader) = loader {
+            self.update_network(|net| net.navigated(loader, time));
+        }
         self.data(|data| {
             data.invalidate_refs();
-            if let Some(loader) = loader {
-                data.log.net.navigated(loader, time);
-            }
             if let Some(recording) = &mut data.recording {
                 recording
                     .steps
@@ -155,6 +183,7 @@ impl Tab {
                 recording.script_id = None;
             }
         });
+        self.signal_readiness();
     }
 
     pub(crate) async fn attach(&self, browser: &impl BrowserDebugger) -> Result<(), String> {
@@ -283,6 +312,25 @@ mod tests {
     use std::future::{Future, poll_fn};
     use std::pin::pin;
     use std::task::{Context, Poll, Waker};
+
+    #[test]
+    fn network_idle_notifies_all_readiness_waiters() {
+        let tab = Tab::default();
+        for id in ["first", "last"] {
+            tab.update_network(|net| {
+                net.request(&json!({"requestId": id, "request": {"url": "http://127.0.0.1/"}}), 1.0, 10);
+            });
+        }
+        let mut one = tab.readiness_notification();
+        let mut two = tab.readiness_notification();
+        tab.update_network(|net| net.finished(&json!({"requestId": "first"}), 2.0));
+        assert_eq!(one.try_recv(), Ok(None));
+        assert_eq!(two.try_recv(), Ok(None));
+
+        tab.update_network(|net| net.finished(&json!({"requestId": "last"}), 3.0));
+        assert_eq!(one.try_recv(), Ok(Some(())));
+        assert_eq!(two.try_recv(), Ok(Some(())));
+    }
 
     #[derive(Default)]
     struct ScriptedDebugger {

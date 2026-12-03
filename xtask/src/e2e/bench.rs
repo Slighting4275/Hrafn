@@ -289,6 +289,28 @@ fn benchmark(c: &Ctx<'_>, site: &str, work: &Path, samples: usize) -> Result<(),
         expect_text(c, "#out", "clicked")?;
         Ok(elapsed)
     })?;
+    let chatgpt = format!("{site}/chatgpt");
+    open(c, &chatgpt, "ChatGPT")?;
+    let mut first_bytes = Vec::with_capacity(samples);
+    measure("Stream a fixture chat answer", samples, |sample| {
+        let prompt = format!("Ravens-{sample}");
+        let start = Instant::now();
+        let (output, first_byte) = c.session
+            .output_with_first_byte(&["chatgpt", "send", &prompt, "--stream", "--timeout", "8"])
+            .map_err(|error| error.to_string())?;
+        let elapsed = start.elapsed();
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+        }
+        let answer = String::from_utf8_lossy(&output.stdout);
+        expect(
+            answer.trim() == format!("You said: {prompt}. Ravens fly at dawn."),
+            "the stream contains the complete answer for this prompt",
+        )?;
+        first_bytes.push(first_byte.ok_or("the stream produced no output")?);
+        Ok(elapsed)
+    })?;
+    print_times("First streamed chat text", &mut first_bytes);
     Ok(())
 }
 
@@ -300,7 +322,13 @@ fn measure(
     let mut times = (0..samples)
         .map(|i| sample(i).map_err(|e| format!("{label}, sample {}: {e}", i + 1)))
         .collect::<Result<Vec<_>, _>>()?;
+    print_times(label, &mut times);
+    Ok(())
+}
+
+fn print_times(label: &str, times: &mut [Duration]) {
     times.sort_unstable();
+    let samples = times.len();
     let left = times[(samples - 1) / 2];
     let right = times[samples / 2];
     let median = left + (right - left) / 2;
@@ -311,7 +339,6 @@ fn measure(
         millis(times[0]),
         millis(times[samples - 1]),
     );
-    Ok(())
 }
 
 fn command(c: &Ctx<'_>, args: &[&str]) -> Result<(Duration, String), String> {

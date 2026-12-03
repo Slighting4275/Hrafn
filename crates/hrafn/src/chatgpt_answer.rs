@@ -3,6 +3,8 @@
 use std::time::{Duration, Instant};
 
 const COMPOSER_PAUSE: Duration = Duration::from_millis(300);
+const EARLY_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const EARLY_POLL_WINDOW: Duration = Duration::from_secs(1);
 const POLL_INTERVAL: Duration = Duration::from_millis(400);
 const QUIET_PERIOD: Duration = Duration::from_millis(1200);
 
@@ -67,19 +69,31 @@ pub(crate) fn send(
     let started = clock.elapsed();
     let mut last_text = String::new();
     let mut last_changed = started;
+    let mut quiet_until: Option<Duration> = None;
     let mut streamed = String::new();
     loop {
-        let remaining = timeout.saturating_sub(clock.elapsed() - started);
+        let now = clock.elapsed();
+        let elapsed = now - started;
+        let remaining = timeout.saturating_sub(elapsed);
         if remaining.is_zero() {
             return Err(format!(
                 "no complete answer after {}s (the partial answer is in `hrafn chatgpt read`)",
                 timeout.as_secs()
             ));
         }
-        clock.pause(remaining.min(POLL_INTERVAL));
+        let interval = if elapsed < EARLY_POLL_WINDOW {
+            EARLY_POLL_INTERVAL
+        } else {
+            POLL_INTERVAL
+        };
+        let pause = quiet_until
+            .map(|deadline| interval.min(deadline.saturating_sub(now)))
+            .unwrap_or(interval);
+        clock.pause(remaining.min(pause));
 
         let observed = page.observe()?;
         if observed.assistant_count <= before.assistant_count {
+            quiet_until = None;
             continue;
         }
         let text = observed.text;
@@ -97,8 +111,10 @@ pub(crate) fn send(
         if text != last_text {
             last_text = text;
             last_changed = now;
-        } else if !observed.generating && !last_text.is_empty() && now - last_changed > QUIET_PERIOD
-        {
+        }
+        quiet_until =
+            (!observed.generating && !last_text.is_empty()).then_some(last_changed + QUIET_PERIOD);
+        if quiet_until.is_some_and(|deadline| now >= deadline) {
             return Ok(last_text);
         }
     }
@@ -190,18 +206,43 @@ mod tests {
     }
 
     #[test]
+    fn streams_a_ready_answer_promptly_and_wakes_at_the_quiet_deadline() {
+        let page = Script::new(
+            [answer(0, false, "")]
+                .into_iter()
+                .chain(std::iter::repeat_with(|| answer(1, false, "Complete")).take(20)),
+        );
+        let clock = ManualClock::default();
+        let mut streamed_at = None;
+        let result = send(
+            &page,
+            &clock,
+            "fixture prompt",
+            Duration::from_secs(5),
+            Some(&mut |chunk| {
+                assert_eq!(chunk, "Complete");
+                assert!(streamed_at.replace(clock.elapsed()).is_none());
+            }),
+        );
+        assert_eq!(result.unwrap(), "Complete");
+        let streamed_at = streamed_at.unwrap();
+        assert_eq!(streamed_at - COMPOSER_PAUSE, Duration::from_millis(100));
+        assert_eq!(clock.elapsed() - streamed_at, QUIET_PERIOD);
+    }
+
+    #[test]
     fn waits_for_a_new_answer_and_returns_the_rewritten_final_text() {
-        let page = Script::new([
-            answer(1, false, "previous"),
-            answer(1, false, "previous"),
-            answer(2, true, "Draft"),
-            answer(2, true, "Draft text"),
-            answer(2, false, "Final ✨"),
-            answer(2, false, "Final ✨"),
-            answer(2, false, "Final ✨"),
-            answer(2, false, "Final ✨"),
-            answer(2, false, "Final ✨"),
-        ]);
+        let page = Script::new(
+            [
+                answer(1, false, "previous"),
+                answer(1, false, "previous"),
+                answer(2, true, "Draft"),
+                answer(2, true, "Draft text"),
+                answer(2, false, "Final ✨"),
+            ]
+            .into_iter()
+            .chain(std::iter::repeat_with(|| answer(2, false, "Final ✨")).take(8)),
+        );
         let clock = ManualClock::default();
         let mut chunks = Vec::new();
         let result = send(
@@ -213,26 +254,24 @@ mod tests {
         );
         assert_eq!(result.unwrap(), "Final ✨");
         assert_eq!(chunks, ["Draft", " text"]);
-        assert_eq!(clock.elapsed(), COMPOSER_PAUSE + POLL_INTERVAL * 8);
+        assert_eq!(
+            clock.elapsed(),
+            COMPOSER_PAUSE + EARLY_POLL_INTERVAL * 4 + QUIET_PERIOD
+        );
         assert!(page.observations.borrow().is_empty());
     }
 
     #[test]
     fn times_out_without_a_new_answer_and_never_resubmits() {
-        let page = Script::new([
-            answer(1, false, "previous"),
-            answer(1, false, "previous"),
-            answer(1, false, "previous"),
-        ]);
+        let page = Script::new(std::iter::repeat_with(|| answer(1, false, "previous")).take(8));
         let clock = ManualClock::default();
         let timeout = Duration::from_millis(650);
         let result = send(&page, &clock, "fixture prompt", timeout, None);
         assert!(result.unwrap_err().contains("no complete answer"));
         assert_eq!(clock.elapsed(), COMPOSER_PAUSE + timeout);
-        assert_eq!(
-            *page.calls.borrow(),
-            ["wait", "observe", "type", "submit", "observe", "observe"]
-        );
+        let calls = page.calls.borrow();
+        assert_eq!(&calls[..4], ["wait", "observe", "type", "submit"]);
+        assert_eq!(&calls[4..], ["observe"; 7]);
     }
 
     #[test]

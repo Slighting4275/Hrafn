@@ -88,11 +88,20 @@ impl<'a> BrowserSession<'a> {
     }
 
     pub(super) fn output(&self, args: &[&str]) -> io::Result<Output> {
-        self.interrupt.output(
-            Command::new(&self.cli)
-                .args(args)
-                .env("HRAFN_SOCKET", &self.socket),
-        )
+        self.interrupt.output(&mut self.cli_command(args))
+    }
+
+    pub(super) fn output_with_first_byte(
+        &self,
+        args: &[&str],
+    ) -> io::Result<(Output, Option<Duration>)> {
+        self.interrupt.output_with_first_byte(&mut self.cli_command(args))
+    }
+
+    fn cli_command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(&self.cli);
+        command.args(args).env("HRAFN_SOCKET", &self.socket);
+        command
     }
 
     // Also used by the disconnected CLI check, while the endpoint and CLI are

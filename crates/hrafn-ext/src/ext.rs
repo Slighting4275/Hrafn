@@ -900,18 +900,22 @@ async fn debugger_page_command(r: &Request, tab: i64) -> Result<Value, String> {
             Ok(json!(format!("hovering over {target} — now at {}", info["url"].as_str().unwrap_or(""))))
         }
         "drag" => {
-            let (x1, y1, from) = resolve_point(tab, &TargetPoint::decode(&r.args, "from", "from_at")).await?;
-            let (x2, y2, to) = resolve_point(tab, &TargetPoint::decode(&r.args, "to", "to_at")).await?;
-            let steps = arg(r, "steps").as_u64().unwrap_or(12).clamp(1, 200);
-            // Reach the start point before pressing: no button is held yet.
-            move_pointer(tab, x1, y1, PointerMove::Unpressed).await?;
-            mouse_btn(tab, "mousePressed", x1, y1, "left", 1).await?;
-            for i in 1..=steps {
-                let f = i as f64 / steps as f64;
-                move_pointer(tab, x1 + (x2 - x1) * f, y1 + (y2 - y1) * f, PointerMove::Dragging).await?;
-            }
-            mouse_btn(tab, "mouseReleased", x2, y2, "left", 1).await?;
-            Ok(json!(format!("dragged {from} to {to}")))
+            let from = TargetPoint::decode(&r.args, "from", "from_at");
+            let to = TargetPoint::decode(&r.args, "to", "to_at");
+            browser_tab(tab)?.drag(&ChromeDebugger(tab), async {
+                let (x1, y1, from) = resolve_point(tab, &from).await?;
+                let (x2, y2, to) = resolve_point(tab, &to).await?;
+                let steps = arg(r, "steps").as_u64().unwrap_or(12).clamp(1, 200);
+                // Reach the start point before pressing: no button is held yet.
+                move_pointer(tab, x1, y1, PointerMove::Unpressed).await?;
+                mouse_btn(tab, "mousePressed", x1, y1, "left", 1).await?;
+                for i in 1..=steps {
+                    let f = i as f64 / steps as f64;
+                    move_pointer(tab, x1 + (x2 - x1) * f, y1 + (y2 - y1) * f, PointerMove::Dragging).await?;
+                }
+                mouse_btn(tab, "mouseReleased", x2, y2, "left", 1).await?;
+                Ok(json!(format!("dragged {from} to {to}")))
+            }).await
         }
         "diff" => {
             let tree = read_tree(tab, None, usize::MAX).await?.tree;

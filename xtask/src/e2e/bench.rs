@@ -107,18 +107,29 @@ fn benchmark(c: &Ctx<'_>, site: &str, work: &Path, samples: usize) -> Result<(),
         )?;
         Ok(elapsed)
     })?;
-    measure("Drag across the local page", samples, |sample| {
-        let url = format!("{home}?drag={sample}");
-        ready(
-            &command(c, &["navigate", &url])?.1,
-            &url,
-            Some("Hrafn test page"),
-        )?;
-        command(c, &["scroll", "top"])?;
-        let (elapsed, _) = command(c, &["drag", "#src", "#dst"])?;
-        expect_text(c, "#dst", "dropped")?;
-        Ok(elapsed)
-    })?;
+    for (label, step_arg) in [("Drag across the local page", None), ("Drag with one move", Some("1"))] {
+        measure(label, samples, |sample| {
+            let url = format!("{home}?drag={}-{}", step_arg.unwrap_or("default"), sample);
+            ready(
+                &command(c, &["navigate", &url])?.1,
+                &url,
+                Some("Hrafn test page"),
+            )?;
+            command(c, &["scroll", "top"])?;
+            let mut args = vec!["drag", "#src", "#dst"];
+            if let Some(steps) = step_arg {
+                args.extend(["--steps", steps]);
+            }
+            let (elapsed, _) = command(c, &args)?;
+            let (_, report) = command(c, &["--json", "eval", "dragReport()"])?;
+            let count = if step_arg.is_some() { 1 } else { 12 };
+            expect(
+                parse(&report)? == serde_json::json!(["dropped", 0, count, true]),
+                "the drag kept its unpressed approach and each trusted move in order",
+            )?;
+            Ok(elapsed)
+        })?;
+    }
     measure("Instant scroll to bottom", samples, |_| {
         command(c, &["scroll", "top"])?;
         let (elapsed, out) = command(c, &["scroll", "bottom"])?;
@@ -135,7 +146,7 @@ fn benchmark(c: &Ctx<'_>, site: &str, work: &Path, samples: usize) -> Result<(),
         let bottom = offsets[1].as_u64();
         expect(
             bottom.is_some_and(|bottom| bottom > 0 && observed == Some(bottom)),
-            "the page reached its maximum scroll offset",
+            &format!("the page reached its maximum scroll offset (observed {observed:?}, maximum {bottom:?}, command {out:?})"),
         )?;
         expect(
             observed == y,

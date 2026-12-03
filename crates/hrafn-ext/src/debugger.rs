@@ -43,6 +43,7 @@ pub(crate) struct Tab {
     data: RefCell<TabData>,
     http: HttpSettings,
     transition: Mutex<()>,
+    drag: Mutex<()>,
     load_revision: Cell<u64>,
     readiness_waiters: RefCell<Vec<oneshot::Sender<()>>>,
     phase: Cell<Phase>,
@@ -188,6 +189,29 @@ impl Tab {
 
     pub(crate) async fn attach(&self, browser: &impl BrowserDebugger) -> Result<(), String> {
         self.ensure_ready(browser).await.map(|_| ())
+    }
+
+    pub(crate) async fn drag<T>(
+        &self,
+        browser: &impl BrowserDebugger,
+        input: impl Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
+        let _drag = self.drag.lock().await;
+        let session = self.ensure_ready(browser).await?;
+        // Chromium's Overlay domain requests unbuffered debugger input even
+        // when no overlay is drawn. Enable it only for this drag.
+        let unbuffered = browser.send("Overlay.enable", json!({})).await.is_ok();
+        let result = input.await;
+        if unbuffered && self.session.get() == session {
+            let restore = browser.send("Overlay.disable", json!({})).await;
+            if result.is_ok()
+                && let Err(error) = restore
+                && !debugger_detached(&error)
+            {
+                return Err(format!("drag completed, but could not restore browser input buffering: {error}"));
+            }
+        }
+        result
     }
 
     pub(crate) async fn http_command(
@@ -345,6 +369,7 @@ mod tests {
     #[derive(Default)]
     struct ScriptedDebugger {
         calls: RefCell<Vec<&'static str>>,
+        methods: RefCell<Vec<String>>,
         initializing: Cell<bool>,
         initialization_error: Cell<Option<&'static str>>,
         command_error: Cell<Option<&'static str>>,
@@ -379,6 +404,7 @@ mod tests {
 
         async fn send(&self, method: &str, _: Value) -> Result<Value, String> {
             self.calls.borrow_mut().push("send");
+            self.methods.borrow_mut().push(method.into());
             match self.command_error.take() {
                 Some(error) => Err(error.into()),
                 None => Ok(json!(method)),
@@ -388,6 +414,36 @@ mod tests {
         async fn wait_to_reattach(&self) {
             self.calls.borrow_mut().push("wait");
         }
+    }
+
+    #[test]
+    fn drag_restores_buffering_after_failure() {
+        let tab = Tab::default();
+        let debugger = ScriptedDebugger::default();
+        let result = tab.drag(&debugger, async { Err::<(), _>("input failed".into()) });
+        assert_eq!(result.now_or_never(), Some(Err("input failed".into())));
+        assert_eq!(*debugger.methods.borrow(), ["Overlay.enable", "Overlay.disable"]);
+    }
+
+    #[test]
+    fn drag_falls_back_when_overlay_is_unavailable() {
+        let tab = Tab::default();
+        let debugger = ScriptedDebugger::default();
+        debugger.command_error.set(Some("method unavailable"));
+        assert_eq!(tab.drag(&debugger, async { Ok(42) }).now_or_never(), Some(Ok(42)));
+        assert_eq!(*debugger.methods.borrow(), ["Overlay.enable"]);
+    }
+
+    #[test]
+    fn drag_does_not_change_buffering_after_its_session_ends() {
+        let tab = Tab::default();
+        let debugger = ScriptedDebugger::default();
+        let result = tab.drag(&debugger, async {
+            tab.detached();
+            Ok(())
+        });
+        assert_eq!(result.now_or_never(), Some(Ok(())));
+        assert_eq!(*debugger.methods.borrow(), ["Overlay.enable"]);
     }
 
     #[test]

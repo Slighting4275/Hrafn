@@ -9,9 +9,16 @@ pub(crate) trait ObservedTab {
     async fn pause(&self, ms: i32);
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Load {
+    Current,
+    Navigation(u64),
+    OpenWebPage(u64),
+}
+
 pub(crate) async fn wait_for_load(
     tab: &impl ObservedTab,
-    before_navigation: Option<u64>,
+    load: Load,
     timeout_ms: f64,
 ) -> Result<Value, String> {
     const UNOBSERVED_GRACE_MS: f64 = 150.0;
@@ -19,6 +26,11 @@ pub(crate) async fn wait_for_load(
     const FAST_POLL_WINDOW_MS: f64 = 1000.0;
     let started_at = tab.now();
     let deadline = started_at + timeout_ms;
+    let before_navigation = match load {
+        Load::Current => None,
+        Load::Navigation(revision) | Load::OpenWebPage(revision) => Some(revision),
+    };
+    let opens_web_page = matches!(load, Load::OpenWebPage(_));
     let mut observed_load = before_navigation.is_none();
     while tab.now() < deadline {
         let revision = tab.load_revision();
@@ -34,13 +46,21 @@ pub(crate) async fn wait_for_load(
         let pending = info["pendingUrl"]
             .as_str()
             .is_some_and(|url| !url.is_empty());
+        let left_initial_blank = !opens_web_page
+            || info["url"]
+                .as_str()
+                .is_some_and(|url| !url.is_empty() && url != "about:blank");
         observed_load |= pending
             || info["status"] == "loading"
-            || before_navigation.is_some_and(|before| revision != before);
+            || before_navigation.is_some_and(|before| revision != before)
+            || (opens_web_page && left_initial_blank);
 
         // Some actions may have no observable transition. Preserve the grace
         // period in that case so a stale complete status cannot return early.
-        if !pending
+        // A newly created tab can report the complete initial about:blank after
+        // a load event. Only the destination can satisfy an open for a web page.
+        if left_initial_blank
+            && !pending
             && info["status"] == "complete"
             && (observed_load || now - started_at >= UNOBSERVED_GRACE_MS)
         {
@@ -104,14 +124,14 @@ mod tests {
 
     #[test]
     fn ready_blank_tabs_and_observed_loads_return_without_a_grace_period() {
-        for before in [None, Some(0)] {
+        for load in [Load::Current, Load::Navigation(0)] {
             let tab = ScriptedTab {
                 time: Cell::new(0),
                 navigated_at: 0,
                 snapshots: vec![(0, complete("ready"))],
             };
             assert_eq!(
-                wait_for_load(&tab, before, 1000.0).now_or_never(),
+                wait_for_load(&tab, load, 1000.0).now_or_never(),
                 Some(Ok(complete("ready")))
             );
             assert_eq!(
@@ -120,6 +140,46 @@ mod tests {
                 "an observed load should not wait for the old grace period"
             );
         }
+    }
+
+    #[test]
+    fn opening_a_web_page_waits_past_the_initial_blank_document() {
+        let ready = json!({"status": "complete", "title": "next", "url": "http://127.0.0.1/next"});
+        let tab = ScriptedTab {
+            time: Cell::new(0),
+            navigated_at: 0,
+            snapshots: vec![
+                (
+                    0,
+                    json!({"status": "complete", "title": "New Tab", "url": "about:blank"}),
+                ),
+                (
+                    15,
+                    json!({"status": "loading", "url": "http://127.0.0.1/next"}),
+                ),
+                (32, ready.clone()),
+            ],
+        };
+        assert_eq!(
+            wait_for_load(&tab, Load::OpenWebPage(0), 1000.0).now_or_never(),
+            Some(Ok(ready))
+        );
+        assert!(tab.now() <= 40.0);
+    }
+
+    #[test]
+    fn an_open_web_page_can_be_ready_without_a_load_event() {
+        let ready = json!({"status": "complete", "url": "https://example.test"});
+        let tab = ScriptedTab {
+            time: Cell::new(0),
+            navigated_at: i32::MAX,
+            snapshots: vec![(0, ready.clone())],
+        };
+        assert_eq!(
+            wait_for_load(&tab, Load::OpenWebPage(0), 1000.0).now_or_never(),
+            Some(Ok(ready))
+        );
+        assert_eq!(tab.now(), 0.0);
     }
 
     #[test]
@@ -134,7 +194,7 @@ mod tests {
             ],
         };
         assert_eq!(
-            wait_for_load(&tab, Some(0), 1000.0).now_or_never(),
+            wait_for_load(&tab, Load::Navigation(0), 1000.0).now_or_never(),
             Some(Ok(complete("next")))
         );
         assert!(tab.now() <= 20.0, "quick navigation took {} ms", tab.now());
@@ -156,7 +216,7 @@ mod tests {
             ],
         };
         assert_eq!(
-            wait_for_load(&tab, Some(0), 1000.0).now_or_never(),
+            wait_for_load(&tab, Load::Navigation(0), 1000.0).now_or_never(),
             Some(Ok(complete("next")))
         );
         assert!(tab.now() < 120.0);
@@ -198,7 +258,7 @@ mod tests {
             ],
         });
         assert_eq!(
-            wait_for_load(&tab, Some(0), 1000.0).now_or_never(),
+            wait_for_load(&tab, Load::Navigation(0), 1000.0).now_or_never(),
             Some(Ok(complete("next")))
         );
     }
@@ -211,7 +271,7 @@ mod tests {
             snapshots: vec![(0, complete("previous"))],
         };
         assert_eq!(
-            wait_for_load(&tab, Some(0), 1000.0).now_or_never(),
+            wait_for_load(&tab, Load::Navigation(0), 1000.0).now_or_never(),
             Some(Ok(complete("previous")))
         );
         assert_eq!(tab.now(), 150.0);
@@ -225,7 +285,7 @@ mod tests {
             snapshots: vec![(0, json!({"status": "loading"}))],
         };
         assert_eq!(
-            wait_for_load(&tab, Some(0), 65.0).now_or_never(),
+            wait_for_load(&tab, Load::Navigation(0), 65.0).now_or_never(),
             Some(Err("the page did not finish loading in time".into()))
         );
         assert_eq!(tab.now(), 65.0);

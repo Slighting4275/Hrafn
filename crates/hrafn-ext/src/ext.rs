@@ -2,7 +2,7 @@
 
 use crate::js::{self, call, from_js, get, now, sleep, to_js};
 use crate::debugger::{BrowserDebugger, Recording, Tab, Tabs};
-use crate::navigation::{self, ObservedTab};
+use crate::navigation::{self, Load, ObservedTab};
 use crate::page::{DEFAULT_MAX_CHARS, EXTENSION_FRAME_DENIED, NO_DEBUGGER, PAGE_FALLBACK_NOTICE, PageAdapter, arg, arg_str, bounded_text, js_str};
 use crate::{ax, keys};
 use futures_util::future::{Either, select};
@@ -347,9 +347,9 @@ impl ObservedTab for ChromeTab {
     }
 }
 
-async fn wait_load(tab: i64, before_navigation: Option<u64>) -> Result<Value, String> {
+async fn wait_load(tab: i64, load: Load) -> Result<Value, String> {
     let browser = ChromeTab { id: tab, state: browser_tab(tab)? };
-    let ready = navigation::wait_for_load(&browser, before_navigation, 60_000.0).await?;
+    let ready = navigation::wait_for_load(&browser, load, 60_000.0).await?;
     Ok(tab_summary(&ready))
 }
 
@@ -573,12 +573,16 @@ async fn dispatch(r: &Request) -> Result<Value, String> {
                 s.tabs.current = Some(id);
             });
             if url == "about:blank" {
-                return wait_load(id, None).await;
+                return wait_load(id, Load::Current).await;
             }
             let _ = attach(id).await;
             let before = browser_tab(id)?.load_revision();
             call(&["chrome", "tabs"], "update", vec![JsValue::from(id as f64), to_js(&json!({"url": url}))]).await?;
-            wait_load(id, Some(before)).await
+            let is_web_page = url.split_once(':').is_some_and(|(scheme, _)| {
+                scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
+            });
+            let load = if is_web_page { Load::OpenWebPage(before) } else { Load::Navigation(before) };
+            wait_load(id, load).await
         }
         "switch" => {
             let id = arg(r, "id").as_i64().ok_or("missing tab id")?;
@@ -760,7 +764,7 @@ async fn debugger_page_command(r: &Request, tab: i64) -> Result<Value, String> {
             };
             let before = browser_tab(tab)?.load_revision();
             call(&["chrome", "tabs"], method, args).await?;
-            wait_load(tab, Some(before)).await
+            wait_load(tab, Load::Navigation(before)).await
         }
         "read" => {
             let mode = arg(r, "mode").as_str().unwrap_or("both");

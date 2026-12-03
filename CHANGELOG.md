@@ -4,6 +4,23 @@ This log covers Hrafn's `main` branch from its first commits through the latest
 published update. Build numbers identify [GitHub Releases][releases]. Release
 dates are in UTC. Earlier entries describe source history.
 
+## [Build 13][build-13] · 2026-12-03
+
+- Chromium reuses the ready debugger target for repeated `eval` calls.
+  Commands still look up untracked or detached tabs. Closing or replacing a
+  tab clears its cached target. A browser test verifies that an explicit eval
+  against a closed tab fails instead of running elsewhere.
+- The 100-eval replay median fell from 100.1 to 87.4 ms on Linux and from
+  87.1 to 68.9 ms on Windows. With the package order reversed it fell from
+  113.8 to 81.4 ms on Linux and from 129.6 to 100.7 ms on Windows. Each
+  comparison used 12 verified samples per package on each runner.
+- The Linux large-reply median took 28.5 ms longer in the first comparison
+  and 2.0 ms longer in the repeat.
+- Both platforms passed all 235 browser regression checks in both comparisons.
+  The release workflow passed the Windows scheduled-updater test.
+  [Native benchmark results][bench-13] · [Reversed order][bench-13-reverse] ·
+  [Release checks][checks-13]
+
 ## [Build 12][build-12] · 2026-12-03
 
 - Chromium uses unbuffered input for hovers and the move before a click. The
@@ -197,6 +214,7 @@ a release.
   and renderer inputs and a host test for concurrent clients.
 
 [releases]: https://github.com/Slighting4275/Hrafn/releases
+[build-13]: https://github.com/Slighting4275/Hrafn/releases/tag/main-13-91b40bb89796ece1c51124e87e6687b6ad9bee50
 [build-12]: https://github.com/Slighting4275/Hrafn/releases/tag/main-12-bc54aebf3e720a47c440e35297b002c28c13083c
 [build-11]: https://github.com/Slighting4275/Hrafn/releases/tag/main-11-34b34a071fbebde5b91fbf4a7320510e4252467d
 [build-10]: https://github.com/Slighting4275/Hrafn/releases/tag/main-10-0b57a436e6a7e0b628efce987ebd44ed66c6c22a
@@ -208,6 +226,9 @@ a release.
 [build-4]: https://github.com/Slighting4275/Hrafn/releases/tag/main-4-e898550d84fd9bd4d9d53782a8177e2610667724
 [build-3]: https://github.com/Slighting4275/Hrafn/releases/tag/main-3-96527982de98c789cd128ac31142637b8b39afaf
 [build-2]: https://github.com/Slighting4275/Hrafn/releases/tag/main-2-90b2e769a4943f76dfa4bc532d3c62e2d2227d65
+[bench-13]: https://github.com/Slighting4275/Hrafn/actions/runs/47066779027
+[bench-13-reverse]: https://github.com/Slighting4275/Hrafn/actions/runs/47067656012
+[checks-13]: https://github.com/Slighting4275/Hrafn/actions/runs/47114859772
 [bench-12]: https://github.com/Slighting4275/Hrafn/actions/runs/47061055987
 [bench-12-reverse]: https://github.com/Slighting4275/Hrafn/actions/runs/47061964655
 [checks-12]: https://github.com/Slighting4275/Hrafn/actions/runs/47064754661

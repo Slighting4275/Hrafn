@@ -111,9 +111,12 @@ impl Tab {
         self.load_revision.get()
     }
 
-    pub(crate) fn navigated(&self, url: &Value) {
+    pub(crate) fn navigated(&self, url: &Value, loader: Option<&str>, time: f64) {
         self.data(|data| {
             data.invalidate_refs();
+            if let Some(loader) = loader {
+                data.log.net.navigated(loader, time);
+            }
             if let Some(recording) = &mut data.recording {
                 recording
                     .steps
@@ -452,7 +455,7 @@ mod tests {
         });
         assert_eq!(tab.resolve_ref("e1"), Some(7));
 
-        tab.navigated(&json!("http://127.0.0.1/next"));
+        tab.navigated(&json!("http://127.0.0.1/next"), Some("next"), 0.0);
         assert_eq!(tab.resolve_ref("e1"), None);
         assert!(
             tab.set_refs(document, HashMap::from([("e1".into(), 7)]))

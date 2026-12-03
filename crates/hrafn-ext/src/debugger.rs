@@ -26,6 +26,11 @@ impl Tabs {
         self.tabs.get(&id).cloned()
     }
 
+    pub(crate) fn ready_target(&self, explicit: Option<i64>) -> Option<i64> {
+        let id = explicit.or(self.current)?;
+        self.tabs.get(&id).filter(|tab| tab.phase.get() == Phase::Ready).map(|_| id)
+    }
+
     pub(crate) fn close(&mut self, id: i64) {
         if let Some(tab) = self.tabs.remove(&id) {
             tab.closed.set(true);
@@ -552,6 +557,27 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn ready_target_respects_explicit_selection_and_debugger_lifetime() {
+        let mut tabs = Tabs::default();
+        let debugger = ScriptedDebugger::default();
+        tabs.track(1);
+        tabs.track(2);
+        tabs.current = Some(1);
+        assert_eq!(tabs.ready_target(None), None);
+        assert_eq!(tabs.get(1).unwrap().attach(&debugger).now_or_never(), Some(Ok(())));
+        assert_eq!(tabs.ready_target(None), Some(1));
+        assert_eq!(tabs.ready_target(Some(2)), None);
+        let explicit = tabs.get(2).unwrap();
+        assert_eq!(explicit.attach(&debugger).now_or_never(), Some(Ok(())));
+        assert_eq!(tabs.ready_target(Some(2)), Some(2));
+        explicit.detached();
+        assert_eq!(tabs.ready_target(Some(2)), None);
+        tabs.close(1);
+        assert_eq!(tabs.ready_target(None), None);
+        assert_eq!(tabs.ready_target(Some(1)), None);
     }
 
     #[test]

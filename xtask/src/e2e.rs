@@ -744,6 +744,13 @@ fn plan_replay(c: &mut Ctx<'_>, site: &str, work: &Path) {
         c.failures.push("quiet replay parse error".into());
     }
     c.check("close the replay fixture", &["tab", "close", &test_tab], |o| o.contains("closed tab"));
+    let (ok, _, error) = c.h(&["--tab", &test_tab, "eval", "document.title"]);
+    if !ok && error.contains(&format!("there is no tab {test_tab}")) {
+        eprintln!("PASS eval rejects the closed explicit target");
+    } else {
+        eprintln!("FAIL eval after closing its target: {error}");
+        c.failures.push("eval rejects the closed explicit target".into());
+    }
 }
 
 fn extension_frame_commands(c: &mut Ctx<'_>, site: &str, work: &Path) {

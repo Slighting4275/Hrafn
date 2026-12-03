@@ -139,12 +139,25 @@ pub fn start(page_action: Function, main_eval: Option<Function>) {
             }
         }),
     );
+    js::listen(
+        &["chrome", "tabs", "onReplaced"],
+        Closure::<dyn FnMut(JsValue, JsValue)>::new(|_added: JsValue, removed: JsValue| {
+            if let Some(id) = removed.as_f64() {
+                with(|s| s.tabs.close(id as i64));
+            }
+        }).into_js_value(),
+    );
     crate::native::start(handle);
 }
 
 async fn handle(request: Request) -> Result<NativeValue, String> {
     if request.cmd == "eval" && has_debugger() {
-        let tab = target_tab(&request).await?;
+        // An attached session already has a target. Tab lifetime events clear
+        // it, so consecutive evaluations can avoid a redundant tabs.get.
+        let tab = match with(|s| s.tabs.ready_target(request.tab)) {
+            Some(tab) => tab,
+            None => target_tab(&request).await?,
+        };
         let reply = evaluate(tab, &arg_str(&request, "code")?).await?;
         if let Some(value) = browser_eval_value(&reply) {
             return Ok(NativeValue::Browser(value));

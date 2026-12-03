@@ -10,8 +10,7 @@ use std::process::{Child, Command, Output, Stdio};
 #[cfg(unix)]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(unix)]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct Interrupt {
@@ -93,7 +92,16 @@ impl Interrupt {
     }
 
     pub(super) fn output(&self, command: &mut Command) -> io::Result<Output> {
+        self.output_with_first_byte(command)
+            .map(|(output, _)| output)
+    }
+
+    pub(super) fn output_with_first_byte(
+        &self,
+        command: &mut Command,
+    ) -> io::Result<(Output, Option<Duration>)> {
         self.checkpoint();
+        let started = Instant::now();
         let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -102,7 +110,11 @@ impl Interrupt {
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         let result = std::thread::scope(|scope| {
-            let stdout = scope.spawn(move || read_output(stdout));
+            let stdout = scope.spawn(move || {
+                let mut first_byte = None;
+                let output = read_stdout(stdout, || first_byte = Some(started.elapsed()))?;
+                Ok::<_, io::Error>((output, first_byte))
+            });
             let stderr = scope.spawn(move || read_output(stderr));
             let status = loop {
                 if self.signal() != 0 {
@@ -120,11 +132,15 @@ impl Interrupt {
                     }
                 }
             };
-            Ok(Output {
-                status,
-                stdout: stdout.join().expect("read subprocess stdout")?,
-                stderr: stderr.join().expect("read subprocess stderr")?,
-            })
+            let (stdout, first_byte) = stdout.join().expect("read subprocess stdout")?;
+            Ok((
+                Output {
+                    status,
+                    stdout,
+                    stderr: stderr.join().expect("read subprocess stderr")?,
+                },
+                first_byte,
+            ))
         });
         // Unwind after the output readers have finished and the child is reaped.
         self.checkpoint();
@@ -143,6 +159,18 @@ impl Drop for Interrupt {
             unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_control), 0) };
         }
     }
+}
+
+fn read_stdout(mut pipe: impl Read, on_first_byte: impl FnOnce()) -> io::Result<Vec<u8>> {
+    let mut first = [0];
+    match pipe.read_exact(&mut first) {
+        Ok(()) => on_first_byte(),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    }
+    let mut output = first.to_vec();
+    pipe.read_to_end(&mut output)?;
+    Ok(output)
 }
 
 fn read_output(mut pipe: impl Read) -> io::Result<Vec<u8>> {

@@ -4,6 +4,19 @@ This log covers Hrafn's `main` branch from its first commits through the latest
 published update. Build numbers identify [GitHub Releases][releases]. Release
 dates are in UTC. Earlier entries describe source history.
 
+## [Build 11][build-11] · 2026-12-03
+
+- Chromium uses unbuffered input during `drag` and restores normal buffering
+  afterward. Drag moves stay trusted and ordered, including native HTML
+  drag-and-drop and its data transfer.
+- In 12 paired samples on each GitHub runner, the median for the default
+  12-move drag fell from 211.9 to 20.9 ms on Linux and from 231.2 to 26.7 ms on
+  Windows. A one-move drag fell from 29.2 to 13.3 ms on Linux and from 48.6 to
+  21.1 ms on Windows.
+- Both platforms passed all 234 browser regression checks. The release
+  workflow also passed the Windows scheduled-updater test.
+  [Native benchmark results][bench-11] · [Release checks][checks-11]
+
 ## [Build 10][build-10] · 2026-12-03
 
 - Chromium forwards structured `eval` results directly through the native
@@ -166,6 +179,7 @@ a release.
   and renderer inputs and a host test for concurrent clients.
 
 [releases]: https://github.com/Slighting4275/Hrafn/releases
+[build-11]: https://github.com/Slighting4275/Hrafn/releases/tag/main-11-34b34a071fbebde5b91fbf4a7320510e4252467d
 [build-10]: https://github.com/Slighting4275/Hrafn/releases/tag/main-10-0b57a436e6a7e0b628efce987ebd44ed66c6c22a
 [build-9]: https://github.com/Slighting4275/Hrafn/releases/tag/main-9-c6a631eb44b60989d7273ac2d7bc721fd142e4f6
 [build-8]: https://github.com/Slighting4275/Hrafn/releases/tag/main-8-310812704c991735f3c11b76d0958636585aad00
@@ -175,6 +189,8 @@ a release.
 [build-4]: https://github.com/Slighting4275/Hrafn/releases/tag/main-4-e898550d84fd9bd4d9d53782a8177e2610667724
 [build-3]: https://github.com/Slighting4275/Hrafn/releases/tag/main-3-96527982de98c789cd128ac31142637b8b39afaf
 [build-2]: https://github.com/Slighting4275/Hrafn/releases/tag/main-2-90b2e769a4943f76dfa4bc532d3c62e2d2227d65
+[bench-11]: https://github.com/Slighting4275/Hrafn/actions/runs/47055696671
+[checks-11]: https://github.com/Slighting4275/Hrafn/actions/runs/47059150508
 [bench-10]: https://github.com/Slighting4275/Hrafn/actions/runs/47050468376
 [checks-10]: https://github.com/Slighting4275/Hrafn/actions/runs/47052634163
 [bench-9]: https://github.com/Slighting4275/Hrafn/actions/runs/47046968057

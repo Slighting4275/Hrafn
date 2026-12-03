@@ -2,8 +2,6 @@ name: Native browser benchmark
 
 on:
   workflow_dispatch:
-  push:
-    branches: [ci/native-speed-dec02]
 
 permissions:
   contents: read

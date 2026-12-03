@@ -14,52 +14,7 @@ env:
   CARGO_TERM_COLOR: never
 
 jobs:
-  package:
-    name: Build and verify both candidate release packages
-    runs-on: ubuntu-22.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - name: Test and install pinned build tools
-        run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-          rustup target add wasm32-unknown-unknown x86_64-pc-windows-gnu
-          cargo test --locked --workspace
-
-          mkdir -p "$RUNNER_TEMP/hrafn-tools"
-          curl --fail --silent --show-error --location --retry 3 \
-            https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz \
-            -o "$RUNNER_TEMP/hrafn-zig.tar.xz"
-          printf '%s  %s\n' '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a' \
-            "$RUNNER_TEMP/hrafn-zig.tar.xz" | sha256sum -c -
-          tar -xf "$RUNNER_TEMP/hrafn-zig.tar.xz" -C "$RUNNER_TEMP/hrafn-tools" --strip-components 1
-          curl --fail --silent --show-error --location --retry 3 \
-            https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz \
-            -o "$RUNNER_TEMP/hrafn-wasm-bindgen.tar.gz"
-          printf '%s  %s\n' '9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f' \
-            "$RUNNER_TEMP/hrafn-wasm-bindgen.tar.gz" | sha256sum -c -
-          tar -xf "$RUNNER_TEMP/hrafn-wasm-bindgen.tar.gz" -C "$RUNNER_TEMP/hrafn-tools" --strip-components 1
-          echo "$RUNNER_TEMP/hrafn-tools" >> "$GITHUB_PATH"
-      - name: Package and verify both native builds
-        run: |
-          cargo xtask update-packages
-          for package in target/hrafn-linux-x64.zip target/hrafn-windows.zip; do
-            unzip -tq "$package"
-            sha256sum "$package"
-          done
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: hrafn-candidate-packages
-          path: |
-            target/hrafn-linux-x64.zip
-            target/hrafn-windows.zip
-          if-no-files-found: error
-          retention-days: 2
-
   linux:
-    needs: package
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
@@ -68,6 +23,8 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          run-id: '47123758313'
+          github-token: ${{ github.token }}
           name: hrafn-candidate-packages
           path: ${{ runner.temp }}/hrafn-candidate
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -95,7 +52,7 @@ jobs:
       - name: Compare both Linux packages on the same runner
         shell: bash
         run: |
-          for variant in baseline candidate; do
+          for variant in candidate baseline; do
             echo "Testing $variant"
             HRAFN_TEST_PACKAGE="$RUNNER_TEMP/hrafn-$variant/hrafn" \
               cargo xtask bench --samples 12 2>&1 | tee "$variant-benchmark.log"
@@ -116,7 +73,6 @@ jobs:
           retention-days: 7
 
   windows:
-    needs: package
     runs-on: windows-2025
     timeout-minutes: 18
     steps:
@@ -125,6 +81,8 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          run-id: '47123758313'
+          github-token: ${{ github.token }}
           name: hrafn-candidate-packages
           path: ${{ runner.temp }}/hrafn-candidate
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -154,7 +112,7 @@ jobs:
       - name: Compare both Windows packages on the same runner
         shell: pwsh
         run: |
-          foreach ($variant in @('baseline', 'candidate')) {
+          foreach ($variant in @('candidate', 'baseline')) {
             $env:HRAFN_TEST_PACKAGE = Join-Path $env:RUNNER_TEMP "hrafn-$variant/hrafn"
             & (Join-Path $env:HRAFN_TEST_PACKAGE 'hrafn.exe') setup --install-only
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -163,7 +121,10 @@ jobs:
             cargo xtask bench --samples 12 2>&1 | Tee-Object -FilePath $log
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          "HRAFN_TEST_PACKAGE=$env:HRAFN_TEST_PACKAGE" >> $env:GITHUB_ENV
+          $candidate = Join-Path $env:RUNNER_TEMP "hrafn-candidate/hrafn"
+          & (Join-Path $candidate "hrafn.exe") setup --install-only
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "HRAFN_TEST_PACKAGE=$candidate" >> $env:GITHUB_ENV
       - name: Run native Windows workspace tests
         shell: pwsh
         run: |

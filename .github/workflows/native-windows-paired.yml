@@ -1,4 +1,4 @@
-name: Native Windows accessibility read benchmark
+name: Native Windows ChatGPT response benchmark
 
 on:
   push:
@@ -14,34 +14,50 @@ env:
   CARGO_TERM_COLOR: never
 
 jobs:
-  extension:
+  package:
     runs-on: ubuntu-22.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Build the fixed extension
+      - name: Install pinned build tools
+        shell: bash
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-          rustup target add wasm32-unknown-unknown
+          rustup target add wasm32-unknown-unknown x86_64-pc-windows-gnu
+
+          mkdir -p "$RUNNER_TEMP/hrafn-tools"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz \
+            -o "$RUNNER_TEMP/hrafn-zig.tar.xz"
+          printf '%s  %s\n' '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a' \
+            "$RUNNER_TEMP/hrafn-zig.tar.xz" | sha256sum -c -
+          tar -xf "$RUNNER_TEMP/hrafn-zig.tar.xz" -C "$RUNNER_TEMP/hrafn-tools" --strip-components 1
+
           curl --fail --silent --show-error --location --retry 3 \
             https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz \
-            -o "$RUNNER_TEMP/wasm-bindgen.tar.gz"
-          printf '%s  %s\n' '9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f' \
-            "$RUNNER_TEMP/wasm-bindgen.tar.gz" | sha256sum -c -
-          tar -xf "$RUNNER_TEMP/wasm-bindgen.tar.gz" --strip-components 1 -C "$RUNNER_TEMP"
-          cargo build --locked --release -p hrafn-ext --target wasm32-unknown-unknown
-          "$RUNNER_TEMP/wasm-bindgen" target/wasm32-unknown-unknown/release/hrafn_ext.wasm \
-            --target web --no-typescript --out-dir "$RUNNER_TEMP/hrafn-extension"
+            -o "$RUNNER_TEMP/hrafn-wasm-bindgen.tar.gz"
+          tar -xf "$RUNNER_TEMP/hrafn-wasm-bindgen.tar.gz" -C "$RUNNER_TEMP/hrafn-tools" --strip-components 1
+          echo "$RUNNER_TEMP/hrafn-tools" >> "$GITHUB_PATH"
+      - name: Build the Win64 release package
+        shell: bash
+        run: |
+          rustc --version
+          zig version
+          wasm-bindgen --version
+          cargo xtask windows
+          unzip -tq target/hrafn-windows.zip
+          sha256sum target/hrafn-windows.zip
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: hrafn-extension
-          path: ${{ runner.temp }}/hrafn-extension/
+          name: hrafn-win64-package-candidate
+          path: target/hrafn-windows.zip
           if-no-files-found: error
           retention-days: 2
+
   paired:
-    needs: extension
+    needs: package
     runs-on: windows-2025
     timeout-minutes: 12
     steps:
@@ -50,34 +66,31 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          name: hrafn-win64-package-candidate
+          path: ${{ runner.temp }}/hrafn-candidate
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
           run-id: '47006750646'
           github-token: ${{ github.token }}
           name: hrafn-win64-package-candidate
-          path: ${{ runner.temp }}/hrafn-paired
+          path: ${{ runner.temp }}/hrafn-baseline
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: hrafn-extension
-          path: ${{ runner.temp }}/hrafn-extension
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          run-id: '47014880509'
+          run-id: '47016875848'
           github-token: ${{ github.token }}
           name: hrafn-extension
           path: ${{ runner.temp }}/hrafn-baseline-extension
-      - name: Prepare the Win64 package and matching browser
+      - name: Prepare the packages and matching browser
         shell: pwsh
         run: |
           rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          $packages = Join-Path $env:RUNNER_TEMP 'hrafn-paired'
-          $zip = Join-Path $packages 'hrafn-windows.zip'
-          Get-FileHash $zip -Algorithm SHA256
-          Expand-Archive $zip $packages
-          $package = Join-Path $packages 'hrafn'
-          & (Join-Path $package 'hrafn.exe') setup --install-only
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "HRAFN_TEST_PACKAGE=$package" >> $env:GITHUB_ENV
+          foreach ($variant in @('baseline', 'candidate')) {
+            $folder = Join-Path $env:RUNNER_TEMP "hrafn-$variant"
+            Expand-Archive (Join-Path $folder 'hrafn-windows.zip') $folder
+          }
+          $baselineExtension = Join-Path $env:RUNNER_TEMP 'hrafn-baseline/hrafn/extension'
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'hrafn-baseline-extension/*') $baselineExtension -Force
           $chromeZip = Join-Path $env:RUNNER_TEMP 'hrafn-chrome.zip'
           Invoke-WebRequest -Uri "https://storage.googleapis.com/chrome-for-testing-public/$env:CHROME_VERSION/win64/chrome-win64.zip" -OutFile $chromeZip
           Expand-Archive $chromeZip $env:RUNNER_TEMP
@@ -85,28 +98,27 @@ jobs:
           (Get-Item $browser).VersionInfo.ProductVersion
           "BRAVE_BIN=$browser" >> $env:GITHUB_ENV
           Get-CimInstance Win32_Processor | Select-Object Name, NumberOfLogicalProcessors
-      - name: Measure both extensions on the same Windows runner
+      - name: Compare both Windows packages on the same runner
         shell: pwsh
         run: |
-          $extension = Join-Path $env:HRAFN_TEST_PACKAGE 'extension'
-          $round = 0
           foreach ($variant in @('baseline', 'candidate')) {
-            $round++
-            $module = if ($variant -eq 'baseline') { 'hrafn-baseline-extension' } else { 'hrafn-extension' }
-            Copy-Item (Join-Path $env:RUNNER_TEMP "$module/*") $extension -Force
-            $log = "$variant-accessibility.log"
-            Write-Host "Round $round $variant"
-            cargo xtask bench --samples 12 2>&1 | Tee-Object -FilePath $log
+            $env:HRAFN_TEST_PACKAGE = Join-Path $env:RUNNER_TEMP "hrafn-$variant/hrafn"
+            & (Join-Path $env:HRAFN_TEST_PACKAGE 'hrafn.exe') setup --install-only
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $match = Select-String -Path $log -Pattern '^Read a small accessibility subtree\s+([0-9.]+) ms'
-            if (!$match) { throw "Scoped read measurement missing from $log" }
+            $log = "$variant-answer.log"
+            Write-Host "Testing $variant"
+            cargo xtask bench --samples 6 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $match = Select-String -Path $log -Pattern '^Stream a fixture chat answer\s+([0-9.]+) ms'
+            if (!$match) { throw "Response measurement missing from $log" }
             $milliseconds = [double]$match.Matches[0].Groups[1].Value
             if ($variant -eq 'baseline') {
               $baseline = $milliseconds
-            } elseif ($milliseconds -gt [math]::Min(180, 0.6 * $baseline)) {
-              throw "Scoped read median $milliseconds ms exceeded the budget set by the baseline of $baseline ms"
+            } elseif ($milliseconds -gt 0.94 * $baseline) {
+              throw "Response median $milliseconds ms exceeded the budget set by the baseline of $baseline ms"
             }
           }
+          "HRAFN_TEST_PACKAGE=$env:HRAFN_TEST_PACKAGE" >> $env:GITHUB_ENV
       - name: Run the Windows browser regression suite
         shell: pwsh
         run: |

@@ -117,7 +117,8 @@ fn benchmark(c: &Ctx<'_>, site: &str, work: &Path, samples: usize) -> Result<(),
         let (elapsed, out) = command(c, &["wait-stable", "--ms", "65", "--timeout", "500"])
             .inspect_err(|_| {
                 for args in [
-                    &["net", "log", "--limit", "25"][..],
+                    &["--json", "net", "log", "--filter", "hrafn-debug-pending"][..],
+                    &["net", "log", "--limit", "25"],
                     &["eval", "JSON.stringify(performance.getEntriesByType('resource').map(({name,responseEnd}) => [name,responseEnd]))"],
                     &["wait-stable", "--ms", "65", "--timeout", "1500"],
                 ] {

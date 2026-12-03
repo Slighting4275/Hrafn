@@ -33,11 +33,11 @@ pub struct Request {
 
 /// The extension's answer to a [`Request`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Response {
+pub struct Response<T = Value> {
     pub id: u64,
     pub ok: bool,
     #[serde(default)]
-    pub result: Value,
+    pub result: T,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

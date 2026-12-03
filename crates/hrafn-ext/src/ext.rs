@@ -296,8 +296,11 @@ impl BrowserDebugger for ChromeDebugger {
             "sendCommand",
             vec![to_js(&json!({"tabId": self.0})), method.into(), to_js(&params)],
         ).await.map_err(|error| format!("{method}: {error}"))?;
-        // A single JSON transfer avoids a Wasm boundary call for each field of a large tree.
-        if matches!(method, "Accessibility.getFullAXTree" | "Accessibility.queryAXTree")
+        // A single JSON transfer avoids a Wasm boundary call for each field of
+        // a browser tree or a structured evaluation result.
+        let structured_eval = method == "Runtime.evaluate"
+            && get(&get(&reply, "result"), "value").is_object();
+        if (structured_eval || matches!(method, "Accessibility.getFullAXTree" | "Accessibility.queryAXTree"))
             && let Ok(json) = js_sys::JSON::stringify(&reply)
             && let Some(encoded) = json.as_string()
             && let Ok(tree) = serde_json::from_str(&encoded)

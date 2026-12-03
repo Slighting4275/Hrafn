@@ -44,6 +44,8 @@ fn host_survives_garbage_and_routes_replies() {
     }
     let mut to_host = host.stdin.take().unwrap();
     let mut from_host = host.stdout.take().unwrap();
+    const COMPACT: &str = r#"{"z":[1,2],"a":"line\nnext"}"#;
+    const PRETTY: &str = "{\n  \"z\": [1, 2],\n  \"a\": \"line\\nnext\"\n}";
 
     // The fake browser: answer every forwarded request with its own cmd as result,
     // after first sending junk the host must ignore.
@@ -59,15 +61,34 @@ fn host_survives_garbage_and_routes_replies() {
         let mut answered = 0;
         while let Ok(Some(bytes)) = frame::read(&mut from_host) {
             let req: Request = serde_json::from_slice(&bytes).unwrap();
-            let reply = serde_json::to_vec(&Response::ok(req.id, serde_json::json!(req.cmd))).unwrap();
+            let reply = match req.cmd.as_str() {
+                "relay-compact" | "relay-pretty" => {
+                    let result = if req.cmd == "relay-compact" { COMPACT } else { PRETTY };
+                    format!(r#"{{"id":{},"ok":true,"result":{result}}}"#, req.id).into_bytes()
+                }
+                _ => serde_json::to_vec(&Response::ok(req.id, serde_json::json!(req.cmd))).unwrap(),
+            };
             frame::write(&mut to_host, &reply).unwrap();
             answered += 1;
-            if answered == 40 {
+            if answered == 42 {
                 break;
             }
         }
         answered
     });
+
+    let mut client = transport::connect(&sock).unwrap();
+    transport::set_timeout(&mut client, Duration::from_secs(10)).unwrap();
+    let mut reader = BufReader::new(client);
+    let relayed: Vec<_> = ["relay-compact", "relay-pretty"].into_iter().map(|command| {
+        let request = Request { id: 700, cmd: command.into(), args: serde_json::Value::Null, tab: None };
+        serde_json::to_writer(reader.get_mut(), &request).unwrap();
+        reader.get_mut().write_all(b"\n").unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        line
+    }).collect();
+    drop(reader);
 
     // Clients: garbage lines get an error reply; real requests come back with the
     // client's own id and the right answer, even with several clients at once.
@@ -106,7 +127,7 @@ fn host_survives_garbage_and_routes_replies() {
     for c in clients {
         c.join().unwrap();
     }
-    assert_eq!(browser.join().unwrap(), 40);
+    assert_eq!(browser.join().unwrap(), 42);
 
     // The fake browser's end of stdin was dropped with its thread: like a closing
     // browser, that must make the host exit by itself and remove its socket.
@@ -127,4 +148,10 @@ fn host_survives_garbage_and_routes_replies() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(exited.is_some_and(|s| s.success()), "host did not exit when the browser closed the pipe");
     assert!(!socket_left, "host left its socket behind");
+    for line in &relayed {
+        let reply: Response = serde_json::from_str(line).unwrap();
+        assert_eq!(reply, Response::ok(700, serde_json::json!({"z":[1,2],"a":"line\nnext"})));
+        assert_eq!(line.bytes().filter(|byte| *byte == b'\n').count(), 1);
+    }
+    assert!(relayed[0].contains(COMPACT), "the host rebuilt the compact payload: {}", relayed[0]);
 }

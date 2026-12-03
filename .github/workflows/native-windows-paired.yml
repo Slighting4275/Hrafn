@@ -1,4 +1,4 @@
-name: Native Windows performance and network regression
+name: Native Windows wheel scrolling benchmark
 
 on:
   push:
@@ -58,7 +58,13 @@ jobs:
         with:
           name: hrafn-extension
           path: ${{ runner.temp }}/hrafn-extension
-      - name: Prepare the fixed package and matching browser
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          run-id: '47010591220'
+          github-token: ${{ github.token }}
+          name: hrafn-extension
+          path: ${{ runner.temp }}/hrafn-baseline-extension
+      - name: Prepare the Win64 package and matching browser
         shell: pwsh
         run: |
           rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
@@ -69,8 +75,6 @@ jobs:
           Get-FileHash $zip -Algorithm SHA256
           Expand-Archive $zip $packages
           $package = Join-Path $packages 'hrafn'
-          Copy-Item (Join-Path $env:RUNNER_TEMP 'hrafn-extension/*') `
-            (Join-Path $package 'extension') -Force
           & (Join-Path $package 'hrafn.exe') setup --install-only
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "HRAFN_TEST_PACKAGE=$package" >> $env:GITHUB_ENV
@@ -81,13 +85,27 @@ jobs:
           (Get-Item $browser).VersionInfo.ProductVersion
           "BRAVE_BIN=$browser" >> $env:GITHUB_ENV
           Get-CimInstance Win32_Processor | Select-Object Name, NumberOfLogicalProcessors
-      - name: Repeat the workload that exposed the stale request
+      - name: Measure both extensions on the same Windows runner
         shell: pwsh
         run: |
-          for ($round = 1; $round -le 8; $round++) {
-            Write-Host "Fixed candidate round $round"
-            cargo xtask bench --samples 20
+          $extension = Join-Path $env:HRAFN_TEST_PACKAGE 'extension'
+          $round = 0
+          foreach ($variant in @('baseline', 'candidate')) {
+            $round++
+            $module = if ($variant -eq 'baseline') { 'hrafn-baseline-extension' } else { 'hrafn-extension' }
+            Copy-Item (Join-Path $env:RUNNER_TEMP "$module/*") $extension -Force
+            $log = "$variant-wheel.log"
+            Write-Host "Round $round $variant"
+            cargo xtask bench --samples 20 2>&1 | Tee-Object -FilePath $log
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $match = Select-String -Path $log -Pattern '^Scroll a page with the wheel\s+([0-9.]+) ms'
+            if (!$match) { throw "Wheel measurement missing from $log" }
+            $milliseconds = [double]$match.Matches[0].Groups[1].Value
+            if ($variant -eq 'baseline') {
+              $baseline = $milliseconds
+            } elseif ($milliseconds -gt [math]::Min(225, 0.75 * $baseline)) {
+              throw "Wheel median $milliseconds ms exceeded the budget set by the baseline of $baseline ms"
+            }
           }
       - name: Run the Windows browser regression suite
         shell: pwsh

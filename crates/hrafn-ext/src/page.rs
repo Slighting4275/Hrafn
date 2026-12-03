@@ -343,7 +343,8 @@ async fn wait_for(
         ),
     };
     let gone = wait.gone;
-    let end = browser.now() + wait.timeout_ms;
+    let start = browser.now();
+    let end = start + wait.timeout_ms;
     let probe_args = wait.probe_args();
     loop {
         let result = match debugger_value(has_debugger, browser.evaluate(&expr)).await {
@@ -365,13 +366,17 @@ async fn wait_for(
                 if gone { "is gone" } else { "is there" }
             )));
         }
-        if browser.now() > end {
+        let now = browser.now();
+        let remaining = end - now;
+        if remaining <= 0.0 {
             return Err(format!(
                 "timed out waiting for {what}{}",
                 if gone { " to go away" } else { "" }
             ));
         }
-        browser.pause(150).await;
+        // Poll quickly for common immediate DOM changes, then back off on long waits.
+        let interval = if now - start < 1000.0 { 25.0 } else { 150.0 };
+        browser.pause(remaining.min(interval).ceil() as i32).await;
     }
 }
 
@@ -383,12 +388,17 @@ async fn wait_stable(
     let quiet = wait.quiet_ms;
     let end = browser.now() + wait.timeout_ms;
     loop {
+        let mut interval: f64 = 100.0;
         match debugger_value(has_debugger, browser.evaluate("document.readyState")).await {
             Ok(Some(ready)) => {
                 let (pending, last) = browser.network_activity();
                 let idle = browser.now() - last;
-                if ready == "complete" && pending == 0 && idle >= quiet {
-                    return Ok(json!("page is stable"));
+                if ready == "complete" && pending == 0 {
+                    if idle >= quiet {
+                        return Ok(json!("page is stable"));
+                    }
+                    // There is no benefit in waiting a full poll after the quiet period ends.
+                    interval = interval.min(quiet - idle);
                 }
                 if browser.now() >= end {
                     let state = ready.as_str().unwrap_or("unknown");
@@ -419,10 +429,11 @@ async fn wait_stable(
                     || e.contains("Cannot find context") => {}
             Err(e) => return Err(e),
         }
-        if browser.now() >= end {
+        let remaining = end - browser.now();
+        if remaining <= 0.0 {
             return Err("page did not settle before the timeout".into());
         }
-        browser.pause(100).await;
+        browser.pause(remaining.min(interval).ceil() as i32).await;
     }
 }
 
@@ -472,6 +483,7 @@ mod tests {
         hold_click_reply: Cell<bool>,
         replies: RefCell<VecDeque<Reply>>,
         time: Cell<f64>,
+        last_network_activity: Cell<f64>,
     }
 
     impl ScriptedPage {
@@ -481,6 +493,7 @@ mod tests {
                 hold_click_reply: Cell::new(false),
                 replies: RefCell::new(replies.into_iter().collect()),
                 time: Cell::new(1000.0),
+                last_network_activity: Cell::new(0.0),
             }
         }
 
@@ -585,7 +598,7 @@ mod tests {
         }
 
         fn network_activity(&self) -> (usize, f64) {
-            (0, 0.0)
+            (0, self.last_network_activity.get())
         }
 
         fn now(&self) -> f64 {
@@ -837,5 +850,60 @@ mod tests {
             page.run("wait_stable", json!({"quiet_ms": 25, "timeout_ms": 200})),
             Ok(json!("main page DOM is stable"))
         );
+    }
+
+    #[test]
+    fn wait_for_detects_a_quick_change_on_the_next_probe() {
+        let page = ScriptedPage::new([
+            ("evaluate", Ok(json!(false))),
+            ("evaluate", Ok(json!(true))),
+        ]);
+        assert_eq!(
+            page.run("wait_for", json!({"selector": "#soon"})),
+            Ok(json!("`#soon` is there"))
+        );
+        assert!(
+            page.now() <= 1025.0,
+            "quick match took {} ms",
+            page.now() - 1000.0
+        );
+    }
+
+    #[test]
+    fn wait_for_does_not_sleep_past_a_short_deadline() {
+        let page = ScriptedPage::new((0..4).map(|_| ("evaluate", Ok(json!(false)))));
+        let tab = Tab::default();
+        let request = request("wait_for", json!({"selector": "#absent", "timeout_ms": 35}));
+        let result = tab.page.execute(&page, &request).now_or_never().unwrap();
+        assert_eq!(result, Err("timed out waiting for `#absent`".into()));
+        assert_eq!(page.now(), 1035.0);
+    }
+
+    #[test]
+    fn wait_stable_respects_the_remaining_quiet_period() {
+        let page = ScriptedPage::new([
+            ("evaluate", Ok(json!("complete"))),
+            ("evaluate", Ok(json!("complete"))),
+        ]);
+        page.last_network_activity.set(page.now());
+        assert_eq!(
+            page.run("wait_stable", json!({"quiet_ms": 65, "timeout_ms": 500})),
+            Ok(json!("page is stable"))
+        );
+        assert_eq!(page.now(), 1065.0);
+    }
+
+    #[test]
+    fn wait_stable_returns_at_the_deadline_when_quiet_is_still_required() {
+        let page = ScriptedPage::new([
+            ("evaluate", Ok(json!("complete"))),
+            ("evaluate", Ok(json!("complete"))),
+        ]);
+        page.last_network_activity.set(page.now());
+        let error = page
+            .run("wait_stable", json!({"quiet_ms": 250, "timeout_ms": 35}))
+            .unwrap_err();
+        assert!(error.contains("page did not settle before the timeout"));
+        assert_eq!(page.now(), 1035.0);
     }
 }

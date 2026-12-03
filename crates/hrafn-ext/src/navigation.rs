@@ -15,6 +15,7 @@ pub(crate) async fn wait_for_load(
     timeout_ms: f64,
 ) -> Result<Value, String> {
     const UNOBSERVED_GRACE_MS: f64 = 150.0;
+    const EARLY_POLL_WINDOW_MS: f64 = 250.0;
     const FAST_POLL_WINDOW_MS: f64 = 1000.0;
     let started_at = tab.now();
     let deadline = started_at + timeout_ms;
@@ -46,7 +47,10 @@ pub(crate) async fn wait_for_load(
             return Ok(info);
         }
 
-        let interval: f64 = if now - started_at < FAST_POLL_WINDOW_MS {
+        let elapsed = now - started_at;
+        let interval: f64 = if elapsed < EARLY_POLL_WINDOW_MS {
+            10.0
+        } else if elapsed < FAST_POLL_WINDOW_MS {
             25.0
         } else {
             100.0
@@ -116,6 +120,24 @@ mod tests {
                 "an observed load should not wait for the old grace period"
             );
         }
+    }
+
+    #[test]
+    fn quick_navigation_is_seen_before_the_first_slow_poll() {
+        let tab = ScriptedTab {
+            time: Cell::new(0),
+            navigated_at: 1,
+            snapshots: vec![
+                (0, complete("previous")),
+                (1, json!({"status": "loading", "title": "next"})),
+                (12, complete("next")),
+            ],
+        };
+        assert_eq!(
+            wait_for_load(&tab, Some(0), 1000.0).now_or_never(),
+            Some(Ok(complete("next")))
+        );
+        assert!(tab.now() <= 20.0, "quick navigation took {} ms", tab.now());
     }
 
     #[test]

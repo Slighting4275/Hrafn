@@ -1,7 +1,6 @@
 //! Binds native messages and reconnect callbacks to the connection that received them.
 
 use hrafn_proto::Response;
-use serde_json::Value;
 use std::rc::{Rc, Weak};
 
 const INITIAL_DELAY: i32 = 1000;
@@ -72,18 +71,18 @@ impl<P> Connection<P> {
         })
     }
 
-    fn reply(
+    fn reply<T: Default>(
         &self,
         origin: RequestOrigin<P>,
-        result: Result<Value, String>,
-    ) -> Option<(Rc<Port<P>>, Response)> {
+        result: Result<T, String>,
+    ) -> Option<(Rc<Port<P>>, Response<T>)> {
         let port = origin.port.upgrade()?;
         if !self.is_current(&port) {
             return None;
         }
         let response = match result {
-            Ok(value) => Response::ok(origin.id, value),
-            Err(error) => Response::err(origin.id, error),
+            Ok(result) => Response { id: origin.id, ok: true, result, error: None },
+            Err(error) => Response { id: origin.id, ok: false, result: T::default(), error: Some(error) },
         };
         Some((port, response))
     }
@@ -94,6 +93,7 @@ mod chrome {
     use super::*;
     use crate::js::{self, call, from_js, get, sleep, to_js};
     use hrafn_proto::{HOST_NAME, Request};
+    use serde_json::Value;
     use std::cell::RefCell;
     use std::future::Future;
     use wasm_bindgen::prelude::*;
@@ -103,10 +103,38 @@ mod chrome {
         static CONNECTION: RefCell<Connection<JsValue>> = RefCell::default();
     }
 
+    pub(crate) enum NativeValue {
+        Json(Value),
+        Browser(JsValue),
+    }
+
+    impl Default for NativeValue {
+        fn default() -> Self {
+            Self::Json(Value::Null)
+        }
+    }
+
+    fn encode_reply(response: Response<NativeValue>) -> Option<JsValue> {
+        let Response { id, ok, result, error } = response;
+        let (result, browser_value) = match result {
+            NativeValue::Json(value) => (value, None),
+            NativeValue::Browser(value) => (Value::Null, Some(value)),
+        };
+        let json = serde_json::to_string(&Response { id, ok, result, error }).ok()?;
+        let message = js_sys::JSON::parse(&json).ok()?;
+        if let Some(value) = browser_value {
+            // Let Chrome serialize its own by-value CDP result in the envelope.
+            js_sys::Reflect::set(&message, &JsValue::from_str("result"), &value)
+                .ok()
+                .filter(|written| *written)?;
+        }
+        Some(message)
+    }
+
     pub(crate) fn start<F, Work>(dispatch: F)
     where
         F: Fn(Request) -> Work + Copy + 'static,
-        Work: Future<Output = Result<Value, String>> + 'static,
+        Work: Future<Output = Result<NativeValue, String>> + 'static,
     {
         js::listen(
             &["chrome", "alarms", "onAlarm"],
@@ -129,7 +157,7 @@ mod chrome {
     fn ensure_connected<F, Work>(dispatch: F)
     where
         F: Fn(Request) -> Work + Copy + 'static,
-        Work: Future<Output = Result<Value, String>> + 'static,
+        Work: Future<Output = Result<NativeValue, String>> + 'static,
     {
         if CONNECTION.with_borrow(|connection| connection.current.is_some()) {
             return;
@@ -161,10 +189,8 @@ mod chrome {
                     let result = dispatch(request).await;
                     if let Some((port, response)) =
                         CONNECTION.with_borrow(|connection| connection.reply(origin, result))
-                        && let Ok(encoded) = serde_json::to_string(&response)
-                        && let Ok(message) = js_sys::JSON::parse(&encoded)
+                        && let Some(message) = encode_reply(response)
                     {
-                        // Cross into JavaScript once for the complete native message.
                         let _ = js::call_sync(&port.0, "postMessage", &message);
                     }
                 });
@@ -203,7 +229,7 @@ mod chrome {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) use chrome::start;
+pub(crate) use chrome::{NativeValue, start};
 
 #[cfg(test)]
 mod tests {

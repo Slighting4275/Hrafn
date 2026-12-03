@@ -227,6 +227,36 @@ fn benchmark(c: &Ctx<'_>, site: &str, work: &Path, samples: usize) -> Result<(),
         Ok(elapsed)
     })?;
 
+    let panel = r#"<section id="bench-panel" aria-label="Read panel"><h2>Read panel</h2><button id="bench-confirm">Confirm</button></section>"#;
+    let sibling = "<section><h2>Unrelated heading</h2><button>Unrelated button</button><p>Unrelated description</p></section>";
+    let enlarge_page = format!(
+        "document.body.insertAdjacentHTML('beforeend', {} + {}.repeat(400))",
+        serde_json::json!(panel),
+        serde_json::json!(sibling),
+    );
+    command(c, &["eval", &enlarge_page])?;
+    measure("Read a small accessibility subtree", samples, |_| {
+        let (elapsed, out) = command(c, &["read", "#bench-panel", "--tree-only"])?;
+        expect(
+            out == "- region \"Read panel\" [e1]\n  - heading \"Read panel\" (level=2) [e2]\n  - button \"Confirm\" [e3]",
+            "the scoped tree contains the panel and its element references",
+        )?;
+        Ok(elapsed)
+    })?;
+    let (_, html) = command(c, &["html", "e3"])?;
+    expect(
+        html.contains(r#"id="bench-confirm""#),
+        "the scoped button reference resolves to the same element",
+    )?;
+    measure("Read the full accessibility tree", samples, |_| {
+        let (elapsed, out) = command(c, &["read", "--tree-only"])?;
+        expect(
+            out.contains("Unrelated heading") && out.contains("truncated"),
+            "the full tree includes unrelated sections and respects the output limit",
+        )?;
+        Ok(elapsed)
+    })?;
+
     open(c, &fallback, "Hrafn test page")?;
     command(
         c,

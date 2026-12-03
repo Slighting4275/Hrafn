@@ -6,7 +6,8 @@ use hrafn::{paths, transport};
 use hrafn_proto::browsers::{BROWSERS, Browser};
 use hrafn_proto::command::Click;
 use hrafn_proto::{HOST_NAME, Request, Response};
-use serde_json::{Value, json};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json, value::RawValue};
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
@@ -191,6 +192,15 @@ impl Session {
         args: Value,
         tab: Option<i64>,
     ) -> Result<Response, String> {
+        self.call_as(cmd, args, tab)
+    }
+
+    fn call_as<T: DeserializeOwned + Default>(
+        &mut self,
+        cmd: &str,
+        args: Value,
+        tab: Option<i64>,
+    ) -> Result<Response<T>, String> {
         let client = match &mut self.client {
             Some(client) => client,
             None => {
@@ -220,13 +230,13 @@ pub(crate) fn probe_status(endpoints: &[std::path::PathBuf], timeout: Duration) 
     exchange(&mut BufReader::new(client), "status", json!({}), None, timeout)
 }
 
-fn exchange(
+fn exchange<T: DeserializeOwned + Default>(
     client: &mut BufReader<transport::Client>,
     cmd: &str,
     args: Value,
     tab: Option<i64>,
     timeout: Duration,
-) -> Result<Response, String> {
+) -> Result<Response<T>, String> {
     transport::set_timeout(client.get_mut(), timeout)
         .map_err(|e| format!("could not set command timeout: {e}"))?;
     let req = Request { id: 1, cmd: cmd.into(), args, tab };
@@ -242,6 +252,18 @@ fn exchange(
 }
 
 fn send_and_print(command: BrowserCommand<'_>, tab: Option<i64>, raw_json: bool) -> i32 {
+    if raw_json && !matches!(command.output, Output::Screenshot(_) | Output::Record(_) | Output::Net(_)) {
+        // The host already supplies compact JSON. Keep the envelope checks and
+        // write the result without building a second copy of its value tree.
+        return match Session::default().call_as::<Box<RawValue>>(command.name, command.args, tab) {
+            Ok(reply) if reply.ok => {
+                println!("{}", reply.result.get());
+                0
+            }
+            Ok(reply) => fail(reply.error.unwrap_or_else(|| "failed".into())),
+            Err(error) => fail(error),
+        };
+    }
     let resp = match call(command.name, command.args, tab) {
         Ok(r) => r,
         Err(e) => return fail(e),

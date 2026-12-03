@@ -612,19 +612,20 @@ fn page_commands(c: &mut Ctx<'_>, site: &str, work: &Path) {
     }
     // The title was changed by the form test, so check the address.
     c.check("back", &["back"], |o| o.contains(&format!("\"url\": \"{site}/\"")));
-    c.check("eval preserves structured values from promises", &[
+    c.check("eval prints compact JSON with structured values from promises", &[
         "--json", "eval", r#"Promise.resolve({z:[null,true],a:'Rocket 🚀\nnext',number:9007199254740991})"#,
     ], |o| {
-        serde_json::from_str::<serde_json::Value>(o).ok() == Some(serde_json::json!({
-            "a": "Rocket 🚀\nnext", "number": 9007199254740991_u64, "z": [null, true],
-        }))
+        o.lines().count() == 1
+            && serde_json::from_str::<serde_json::Value>(o).ok() == Some(serde_json::json!({
+                "a": "Rocket 🚀\nnext", "number": 9007199254740991_u64, "z": [null, true],
+            }))
     });
     c.check("eval preserves UTF-8 output for a lone surrogate", &[
         "--json", "eval", "[String.fromCharCode(0xd800)]",
     ], |o| serde_json::from_str::<serde_json::Value>(o).ok() == Some(serde_json::json!(["�"])));
-    let (ok, _, err) = c.h(&["eval", "throw new Error('boom')"]);
-    if !ok && err.contains("boom") {
-        eprintln!("PASS eval errors fail with the message");
+    let (ok, out, err) = c.h(&["--json", "eval", "throw new Error('boom')"]);
+    if !ok && out.is_empty() && err.contains("boom") {
+        eprintln!("PASS eval errors fail with the message on stderr");
     } else {
         eprintln!("FAIL eval errors");
         c.failures.push("eval error".into());

@@ -1,6 +1,6 @@
 //! Measure real CLI round trips and assert the effects against local fixtures.
 
-use super::{Ctx, run_with_fixture};
+use super::{Ctx, run_with_fixture, tree_preview};
 use serde_json::Value;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -332,6 +332,13 @@ fn benchmark(c: &Ctx<'_>, site: &str, work: &Path, samples: usize) -> Result<(),
         html.contains(r#"id="bench-confirm""#),
         "the scoped button reference resolves to the same element",
     )?;
+    let (_, full_tree) = command(c, &["read", "--tree-only"])?;
+    let expected_preview = tree_preview(&full_tree, 160);
+    measure("Read a bounded accessibility preview", samples, |_| {
+        let (elapsed, out) = command(c, &["read", "--tree-only", "--max-chars", "160"])?;
+        expect(out == expected_preview, "the preview matches the full tree prefix and refs")?;
+        Ok(elapsed)
+    })?;
     measure("Read the full accessibility tree", samples, |_| {
         let (elapsed, out) = command(c, &["read", "--tree-only"])?;
         expect(

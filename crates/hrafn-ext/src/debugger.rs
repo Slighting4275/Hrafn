@@ -68,6 +68,7 @@ enum Phase {
 pub(crate) struct TabData {
     document: u64,
     refs: HashMap<String, i64>,
+    pub(crate) ax_preview_full_from: Option<usize>,
     pub(crate) log: TabLog,
     pub(crate) recording: Option<Recording>,
     pub(crate) last_tree: Option<String>,
@@ -77,6 +78,7 @@ impl TabData {
     fn invalidate_refs(&mut self) {
         self.document = self.document.wrapping_add(1);
         self.refs.clear();
+        self.ax_preview_full_from = None;
     }
 }
 
@@ -590,6 +592,7 @@ mod tests {
         tab.set_refs(document, HashMap::from([("e1".into(), 7)]))
             .unwrap();
         tab.data(|data| {
+            data.ax_preview_full_from = Some(160);
             data.last_tree = Some("old tree".into());
             data.recording = Some(Recording::default());
         });
@@ -602,6 +605,7 @@ mod tests {
                 .is_err()
         );
         tab.data(|data| {
+            assert_eq!(data.ax_preview_full_from, None);
             assert_eq!(data.last_tree.as_deref(), Some("old tree"));
             assert_eq!(
                 data.recording.as_ref().unwrap().steps,

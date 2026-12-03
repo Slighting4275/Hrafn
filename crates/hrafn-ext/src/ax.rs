@@ -52,6 +52,7 @@ pub struct Rendered {
     pub refs: HashMap<String, i64>,
     /// (ref, role, name) for every element that got a ref
     pub items: Vec<(String, String, String)>,
+    pub(crate) incomplete: bool,
 }
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
@@ -102,7 +103,7 @@ pub fn render(nodes: &[Value], root_backend: Option<i64>, max_chars: usize) -> R
     let mut w = Walk {
         by_id: &by_id,
         max: max_chars,
-        out: Rendered { tree: String::new(), refs: HashMap::new(), items: Vec::new() },
+        out: Rendered { tree: String::new(), refs: HashMap::new(), items: Vec::new(), incomplete: root.is_none() },
         truncated: false,
         too_deep: false,
         seen: HashSet::new(),
@@ -192,8 +193,15 @@ impl<'a> Walk<'a> {
         }
         let by_id = self.by_id;
         for c in n["childIds"].as_array().into_iter().flatten() {
-            if let Some(child) = c.as_str().and_then(|id| by_id.get(id)) {
-                self.walk(child, child_depth, nesting + 1, &my_name);
+            if self.truncated {
+                break;
+            }
+            if let Some(id) = c.as_str() {
+                if let Some(child) = by_id.get(id) {
+                    self.walk(child, child_depth, nesting + 1, &my_name);
+                } else {
+                    self.out.incomplete = true;
+                }
             }
         }
     }
@@ -251,6 +259,22 @@ mod tests {
         );
         assert_eq!(r.refs["e3"], 14);
         assert_eq!(r.items[1], ("e2".into(), "heading".into(), "Welcome".into()));
+    }
+
+    #[test]
+    fn preview_requires_children_only_until_the_output_is_cut_off() {
+        let page = page();
+        let mut missing_early = page.clone();
+        missing_early.retain(|node| node["nodeId"] != "3");
+        assert!(render(&missing_early, None, 72).incomplete);
+
+        let mut missing_late = page.clone();
+        missing_late.retain(|node| node["nodeId"] != "7");
+        let preview = render(&missing_late, None, 72);
+        let full = render(&page, None, 72);
+        assert!(!preview.incomplete);
+        assert_eq!(preview.tree, full.tree);
+        assert_eq!(preview.refs, full.refs);
     }
 
     #[test]

@@ -474,9 +474,29 @@ fn decode_eval(reply: JsValue) -> Result<Value, String> {
 
 /// Fresh accessibility tree for a tab; also stores the refs it hands out.
 async fn read_tree(tab: i64, root: Option<i64>, max: usize) -> Result<ax::Rendered, String> {
+    const PREVIEW_MAX_CHARS: usize = 256;
+
     let state = browser_tab(tab)?;
     state.attach(&ChromeDebugger(tab)).await?;
     let document = state.document();
+    if root.is_none()
+        && max <= PREVIEW_MAX_CHARS
+        && state.data(|data| data.ax_preview_full_from.is_none_or(|limit| max < limit))
+        && let Ok(preview) = cdp(tab, "Accessibility.getFullAXTree", json!({"depth": 2})).await
+    {
+        let nodes = preview["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let rendered = ax::render(nodes, None, max);
+        if !rendered.incomplete {
+            state.set_refs(document, rendered.refs.clone())?;
+            return Ok(rendered);
+        }
+        // Larger previews also need the full snapshot on this document.
+        if state.document() == document {
+            state.data(|data| {
+                data.ax_preview_full_from = Some(data.ax_preview_full_from.map_or(max, |limit| max.min(limit)));
+            });
+        }
+    }
     let scoped = match root {
         Some(backend) => cdp(tab, "Accessibility.queryAXTree", json!({
             "backendNodeId": backend,

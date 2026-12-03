@@ -2,6 +2,7 @@
 
 use crate::js::{self, call, from_js, get, now, sleep, to_js};
 use crate::debugger::{BrowserDebugger, Recording, Tab, Tabs};
+use crate::native::NativeValue;
 use crate::navigation::{self, Load, ObservedTab};
 use crate::page::{DEFAULT_MAX_CHARS, EXTENSION_FRAME_DENIED, NO_DEBUGGER, PAGE_FALLBACK_NOTICE, PageAdapter, arg, arg_str, bounded_text, js_str};
 use crate::{ax, keys};
@@ -141,8 +142,16 @@ pub fn start(page_action: Function, main_eval: Option<Function>) {
     crate::native::start(handle);
 }
 
-async fn handle(request: Request) -> Result<Value, String> {
-    dispatch(&request).await
+async fn handle(request: Request) -> Result<NativeValue, String> {
+    if request.cmd == "eval" && has_debugger() {
+        let tab = target_tab(&request).await?;
+        let reply = evaluate(tab, &arg_str(&request, "code")?).await?;
+        if let Some(value) = browser_eval_value(&reply) {
+            return Ok(NativeValue::Browser(value));
+        }
+        return decode_eval(reply).map(NativeValue::Json);
+    }
+    dispatch(&request).await.map(NativeValue::Json)
 }
 
 // ------------------------------------------------------------------ events
@@ -266,6 +275,19 @@ async fn target_tab(req: &Request) -> Result<i64, String> {
 
 struct ChromeDebugger(i64);
 
+impl ChromeDebugger {
+    async fn send_js(&self, method: &str, params: Value) -> Result<JsValue, String> {
+        if !has_debugger() {
+            return Err(NO_DEBUGGER.into());
+        }
+        call(
+            &["chrome", "debugger"],
+            "sendCommand",
+            vec![to_js(&json!({"tabId": self.0})), method.into(), to_js(&params)],
+        ).await.map_err(|error| format!("{method}: {error}"))
+    }
+}
+
 impl BrowserDebugger for ChromeDebugger {
     async fn connect(&self) -> Result<(), String> {
         let tab = self.0;
@@ -312,37 +334,32 @@ impl BrowserDebugger for ChromeDebugger {
     }
 
     async fn send(&self, method: &str, params: Value) -> Result<Value, String> {
-        if !has_debugger() {
-            return Err(NO_DEBUGGER.into());
-        }
-        let reply = call(
-            &["chrome", "debugger"],
-            "sendCommand",
-            vec![to_js(&json!({"tabId": self.0})), method.into(), to_js(&params)],
-        ).await.map_err(|error| format!("{method}: {error}"))?;
-        // A single JSON transfer avoids a Wasm boundary call for each field of
-        // a browser tree or a structured evaluation result.
-        let bulk = match method {
-            "Accessibility.getFullAXTree" | "Accessibility.queryAXTree" => {
-                AX_REPLY_KEYS.with(|keys| js_sys::JSON::stringify_with_replacer(&reply, keys))
-                    .ok()
-            }
-            "Runtime.evaluate" if get(&get(&reply, "result"), "value").is_object() => {
-                js_sys::JSON::stringify(&reply).ok()
-            }
-            _ => None,
-        };
-        if let Some(encoded) = bulk.and_then(|json| json.as_string())
-            && let Ok(tree) = serde_json::from_str(&encoded)
-        {
-            return Ok(tree);
-        }
-        Ok(from_js(reply))
+        Ok(decode_cdp(method, self.send_js(method, params).await?))
     }
 
     async fn wait_to_reattach(&self) {
         sleep(200).await;
     }
+}
+
+fn decode_cdp(method: &str, reply: JsValue) -> Value {
+    // A single JSON transfer avoids a Wasm boundary call for each field of
+    // a browser tree or a structured evaluation result needed inside Rust.
+    let bulk = match method {
+        "Accessibility.getFullAXTree" | "Accessibility.queryAXTree" => {
+            AX_REPLY_KEYS.with(|keys| js_sys::JSON::stringify_with_replacer(&reply, keys)).ok()
+        }
+        "Runtime.evaluate" if get(&get(&reply, "result"), "value").is_object() => {
+            js_sys::JSON::stringify(&reply).ok()
+        }
+        _ => None,
+    };
+    if let Some(encoded) = bulk.and_then(|json| json.as_string())
+        && let Ok(tree) = serde_json::from_str(&encoded)
+    {
+        return tree;
+    }
+    from_js(reply)
 }
 
 async fn attach(tab: i64) -> Result<(), String> {
@@ -391,8 +408,34 @@ async fn wait_load(tab: i64, load: Load) -> Result<Value, String> {
     Ok(tab_summary(&ready))
 }
 
+async fn evaluate(tab: i64, expr: &str) -> Result<JsValue, String> {
+    let debugger = ChromeDebugger(tab);
+    let params = json!({"expression": expr, "returnByValue": true, "awaitPromise": true, "userGesture": true});
+    browser_tab(tab)?.send_with(&debugger, params, async |params| {
+        debugger.send_js("Runtime.evaluate", params).await
+    }).await
+}
+
+fn browser_eval_value(reply: &JsValue) -> Option<JsValue> {
+    if !get(reply, "exceptionDetails").is_undefined() {
+        return None;
+    }
+    let value = get(&get(reply, "result"), "value");
+    if !value.is_object() {
+        return None;
+    }
+    // Chrome can emit escaped lone surrogates, which the Rust CLI cannot decode.
+    // Leave those replies on the existing UTF-8 conversion path.
+    let json = js_sys::JSON::stringify(&value).ok()?;
+    (!json.includes("\\ud", 0)).then_some(value)
+}
+
 async fn eval(tab: i64, expr: &str) -> Result<Value, String> {
-    let mut r = cdp(tab, "Runtime.evaluate", json!({"expression": expr, "returnByValue": true, "awaitPromise": true, "userGesture": true})).await?;
+    decode_eval(evaluate(tab, expr).await?)
+}
+
+fn decode_eval(reply: JsValue) -> Result<Value, String> {
+    let mut r = decode_cdp("Runtime.evaluate", reply);
     if let Some(d) = r.get("exceptionDetails") {
         let msg = d["exception"]["description"].as_str().or(d["text"].as_str()).unwrap_or("exception").to_string();
         return Err(msg);
@@ -1068,7 +1111,6 @@ async fn debugger_page_command(r: &Request, tab: i64) -> Result<Value, String> {
             let dpr = eval(tab, "window.devicePixelRatio").await?.as_f64().unwrap_or(1.0);
             Ok(json!({"data": shot["data"], "dpr": dpr, "origin": [origin_x, origin_y]}))
         }
-        "eval" => eval(tab, &arg_str(r, "code")?).await,
         "net" if arg(r, "action") == "body" => {
             let id = arg_str(r, "id")?;
             let b = cdp(tab, "Network.getResponseBody", json!({"requestId": id}))

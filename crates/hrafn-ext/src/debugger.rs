@@ -286,15 +286,25 @@ impl Tab {
         method: &str,
         params: Value,
     ) -> Result<Value, String> {
+        self.send_with(browser, params, async |params| browser.send(method, params).await)
+            .await
+    }
+
+    pub(crate) async fn send_with<T>(
+        &self,
+        browser: &impl BrowserDebugger,
+        params: Value,
+        send: impl AsyncFn(Value) -> Result<T, String>,
+    ) -> Result<T, String> {
         let session = self.ensure_ready(browser).await?;
-        match browser.send(method, params.clone()).await {
+        match send(params.clone()).await {
             Err(error) if debugger_detached(&error) => {
                 if self.session.get() == session {
                     self.detached();
                 }
                 browser.wait_to_reattach().await;
                 self.ensure_ready(browser).await?;
-                browser.send(method, params).await
+                send(params).await
             }
             result => result,
         }

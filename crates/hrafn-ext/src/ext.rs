@@ -376,7 +376,7 @@ impl ObservedTab for ChromeTab {
     }
 
     async fn pause(&self, ms: i32) {
-        wait_for_readiness(&self.state, ms).await;
+        sleep(ms).await;
     }
 }
 

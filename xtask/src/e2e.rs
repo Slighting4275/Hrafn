@@ -43,11 +43,16 @@ rightClickTarget.addEventListener("mousemove", (event) => {
 const dragSource = document.getElementById("src");
 const dragTarget = document.getElementById("dst");
 let dragging = false;
+const dragMoves = [];
 dragSource.addEventListener("mousemove", (event) => {
   if (!dragging) dragSource.dataset.approachButtons = event.buttons;
 });
 document.addEventListener("mousedown", (event) => {
   dragging = event.target === dragSource && event.button === 0;
+  if (dragging) dragMoves.length = 0;
+}, true);
+document.addEventListener("mousemove", (event) => {
+  if (dragging) dragMoves.push({ y: event.clientY, buttons: event.buttons, trusted: event.isTrusted });
 }, true);
 document.addEventListener("mouseup", (event) => {
   if (dragging && event.target === dragTarget && event.button === 0) {
@@ -55,6 +60,11 @@ document.addEventListener("mouseup", (event) => {
   }
   dragging = false;
 }, true);
+function dragReport() {
+  return [dragTarget.textContent, Number(dragSource.dataset.approachButtons), dragMoves.length,
+    dragMoves.every((move, index) => move.trusted && move.buttons === 1 &&
+      (index === 0 || move.y > dragMoves[index - 1].y))];
+}
 </script></body></html>"#;
 
 /// Mock of ChatGPT's late-2026 page structure, as seen on the real site: messages
@@ -437,14 +447,23 @@ fn page_commands(c: &mut Ctx<'_>, site: &str, work: &Path) {
     );
     c.check("drag", &["drag", "#src", "#dst"], |o| o.contains("dragged"));
     c.check(
-        "drag worked",
-        &["eval", r#"(() => {
-            const result = document.getElementById('dst').textContent;
-            const {approachButtons} = document.getElementById('src').dataset;
-            return `${result}; buttons before press=${approachButtons ?? 'no mousemove'}`;
-        })()"#],
-        |o| o.trim() == "dropped; buttons before press=0",
+        "drag released after 12 ordered, trusted moves",
+        &["--json", "eval", "dragReport()"],
+        |o| serde_json::from_str::<serde_json::Value>(o).ok() == Some(serde_json::json!(["dropped", 0, 12, true])),
     );
+    c.check("prepare a native HTML drag and drop", &["eval", r#"(() => {
+        const source = document.getElementById('src');
+        const target = document.getElementById('dst');
+        source.draggable = true;
+        source.addEventListener('dragstart', event => event.dataTransfer.setData('text/plain', 'native drop'));
+        target.addEventListener('dragover', event => event.preventDefault());
+        target.addEventListener('drop', event => {
+            event.preventDefault();
+            target.textContent = event.dataTransfer.getData('text/plain');
+        });
+    })()"#], |_| true);
+    c.check("drag a native HTML element", &["drag", "#src", "#dst"], |o| o.contains("dragged"));
+    c.check("native drag delivered its data", &["eval", "document.getElementById('dst').textContent"], |o| o.trim() == "native drop");
     c.check("click --at coordinates", &["eval", "(() => { const r = document.getElementById('go').getBoundingClientRect(); document.getElementById('out').textContent = 'reset'; return Math.round(r.x + r.width / 2) + ',' + Math.round(r.y + r.height / 2); })()"], |_| true);
     let (_, at, _) = c.h(&["eval", "(() => { const r = document.getElementById('go').getBoundingClientRect(); return Math.round(r.x + r.width / 2) + ',' + Math.round(r.y + r.height / 2); })()"]);
     c.check("click at X,Y", &["click", "--at", at.trim()], |o| o.contains("clicked"));

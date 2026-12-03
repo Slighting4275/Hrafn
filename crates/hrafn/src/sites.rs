@@ -723,14 +723,17 @@ mod tests {
     fn chatgpt_uses_enter_only_when_no_send_button_is_visible() {
         use std::cell::RefCell;
 
-        for visible in [true, false] {
+        for (control, expected, calls) in [
+            (json!({"point": [20, 40]}), Err("click outcome could not be confirmed".into()), &["eval", Click::NAME][..]),
+            (json!({"disabled": false}), Ok(()), &["eval", "keys"][..]),
+            (json!({"disabled": true}), Err("the ChatGPT send control did not become enabled".into()), &["eval"][..]),
+        ] {
             let commands = RefCell::new(Vec::new());
             let rpc = |name: &str, args: Value, tab: Option<i64>| {
                 assert_eq!(tab, Some(7));
                 commands.borrow_mut().push(name.to_owned());
                 match name {
-                    "eval" if visible => Ok(json!([20, 40])),
-                    "eval" => Ok(Value::Null),
+                    "eval" => Ok(control.clone()),
                     Click::NAME => {
                         assert_eq!(Click::decode(&args).point.coordinates()?, Some([20.0, 40.0]));
                         Err("click outcome could not be confirmed".into())
@@ -743,13 +746,8 @@ mod tests {
                 }
             };
             let result = ChatGptPage { rpc: &rpc, tab: 7 }.submit();
-            if visible {
-                assert_eq!(result, Err("click outcome could not be confirmed".into()));
-                assert_eq!(*commands.borrow(), ["eval", Click::NAME]);
-            } else {
-                assert_eq!(result, Ok(()));
-                assert_eq!(*commands.borrow(), ["eval", "keys"]);
-            }
+            assert_eq!(result, expected);
+            assert_eq!(*commands.borrow(), calls);
         }
     }
 

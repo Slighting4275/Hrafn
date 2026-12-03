@@ -199,7 +199,9 @@ impl<'a> Walk<'a> {
             if let Some(id) = c.as_str() {
                 if let Some(child) = by_id.get(id) {
                     self.walk(child, child_depth, nesting + 1, &my_name);
-                } else {
+                } else if role != "StaticText" || !id.starts_with('-') {
+                    // Chromium's anonymous children of static text are inline
+                    // text boxes, which the outline skips even when present.
                     self.out.incomplete = true;
                 }
             }
@@ -272,6 +274,20 @@ mod tests {
         missing_late.retain(|node| node["nodeId"] != "7");
         let preview = render(&missing_late, None, 72);
         let full = render(&page, None, 72);
+        assert!(!preview.incomplete);
+        assert_eq!(preview.tree, full.tree);
+        assert_eq!(preview.refs, full.refs);
+    }
+
+    #[test]
+    fn preview_accepts_omitted_inline_text_boxes() {
+        let mut nodes = page();
+        nodes[3]["childIds"] = json!(["-1"]);
+        let inline = node("-1", Some("4"), "InlineTextBox", "Welcome", &[], 0);
+        nodes.push(inline);
+        let full = render(&nodes, None, 72);
+        nodes.pop();
+        let preview = render(&nodes, None, 72);
         assert!(!preview.incomplete);
         assert_eq!(preview.tree, full.tree);
         assert_eq!(preview.refs, full.refs);

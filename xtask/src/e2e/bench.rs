@@ -186,6 +186,21 @@ fn benchmark(c: &Ctx<'_>, site: &str, work: &Path, samples: usize) -> Result<(),
         "a canceled wheel event leaves the page in place",
     )?;
 
+    let settle = work.join("settle-response.plan");
+    let request = "window.settleBody = null; fetch('/bench/settle', {cache: 'no-store'}).then(response => { response.text().then(body => { window.settleBody = body; }); })";
+    let check = "if (window.settleBody !== 'ready') throw new Error('wait-stable returned before the response completed')";
+    let script = format!(
+        "eval {}\nwait-stable --ms 0 --timeout 2000\neval {}\n",
+        serde_json::json!(request), serde_json::json!(check),
+    );
+    std::fs::write(&settle, script).map_err(|error| format!("write response fixture: {error}"))?;
+    let settle = settle.to_str().ok_or("fixture plan path is not UTF-8")?;
+    measure("Replay with a pending response", samples, |_| {
+        let (elapsed, out) = command(c, &["run", settle, "--quiet"])?;
+        expect(out == "3 passed, 0 failed", "the plan waited for the complete response")?;
+        Ok(elapsed)
+    })?;
+
     let plan = work.join("bench.plan");
     std::fs::write(&plan, "click #go\n").map_err(|e| format!("write fixture plan: {e}"))?;
     let plan = plan.to_str().ok_or("fixture plan path is not UTF-8")?;

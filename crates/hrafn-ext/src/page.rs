@@ -38,6 +38,7 @@ pub(crate) trait PageAdapter {
     async fn send_click_once(&self, x: f64, y: f64, button: &str, count: u32)
     -> Result<(), String>;
     fn network_activity(&self) -> (usize, f64);
+    async fn wait_for_stability_change(&self, ms: i32);
     fn now(&self) -> f64;
     async fn pause(&self, ms: i32);
 }
@@ -433,7 +434,7 @@ async fn wait_stable(
         if remaining <= 0.0 {
             return Err("page did not settle before the timeout".into());
         }
-        browser.pause(remaining.min(interval).ceil() as i32).await;
+        browser.wait_for_stability_change(remaining.min(interval).ceil() as i32).await;
     }
 }
 
@@ -484,6 +485,7 @@ mod tests {
         replies: RefCell<VecDeque<Reply>>,
         time: Cell<f64>,
         last_network_activity: Cell<f64>,
+        network_finishes_at: Option<f64>,
     }
 
     impl ScriptedPage {
@@ -494,6 +496,7 @@ mod tests {
                 replies: RefCell::new(replies.into_iter().collect()),
                 time: Cell::new(1000.0),
                 last_network_activity: Cell::new(0.0),
+                network_finishes_at: None,
             }
         }
 
@@ -598,7 +601,17 @@ mod tests {
         }
 
         fn network_activity(&self) -> (usize, f64) {
+            if let Some(finish) = self.network_finishes_at {
+                return if self.now() < finish { (1, 1000.0) } else { (0, finish) };
+            }
             (0, self.last_network_activity.get())
+        }
+
+        async fn wait_for_stability_change(&self, ms: i32) {
+            let now = self.now();
+            let deadline = now + f64::from(ms);
+            let wake = self.network_finishes_at.filter(|finish| *finish > now);
+            self.time.set(wake.map_or(deadline, |finish| finish.min(deadline)));
         }
 
         fn now(&self) -> f64 {
@@ -891,6 +904,22 @@ mod tests {
             Ok(json!("page is stable"))
         );
         assert_eq!(page.now(), 1065.0);
+    }
+
+    #[test]
+    fn wait_stable_wakes_when_the_last_request_finishes() {
+        let page = ScriptedPage {
+            network_finishes_at: Some(1030.0),
+            ..ScriptedPage::new([
+                ("evaluate", Ok(json!("complete"))),
+                ("evaluate", Ok(json!("complete"))),
+            ])
+        };
+        assert_eq!(
+            page.run("wait_stable", json!({"quiet_ms": 0, "timeout_ms": 500})),
+            Ok(json!("page is stable"))
+        );
+        assert_eq!(page.now(), 1030.0);
     }
 
     #[test]

@@ -113,12 +113,20 @@ pub fn start(page_action: Function, main_eval: Option<Function>) {
     js::listen(
         &["chrome", "tabs", "onUpdated"],
         Closure::<dyn FnMut(JsValue, JsValue, JsValue)>::new(|tab: JsValue, change: JsValue, _info: JsValue| {
-            let loading = get(&change, "status").as_string().as_deref() == Some("loading");
-            if (loading || get(&change, "url").is_string())
+            let status = get(&change, "status").as_string();
+            let loading = status.as_deref() == Some("loading");
+            let complete = status.as_deref() == Some("complete");
+            let url_changed = get(&change, "url").is_string();
+            if (loading || complete || url_changed)
                 && let Some(tab) = tab.as_f64()
                 && let Ok(session) = browser_tab(tab as i64)
             {
-                session.note_load(loading);
+                if loading || url_changed {
+                    session.note_load(loading);
+                }
+                if complete {
+                    session.signal_readiness();
+                }
             }
         }).into_js_value(),
     );
@@ -158,6 +166,14 @@ fn on_cdp_event(tab: i64, method: &str, params: JsValue) {
         session.navigated(&p["frame"]["url"], p["frame"]["loaderId"].as_str(), t);
         return;
     }
+    match method {
+        "Network.requestWillBeSent" => return session.update_network(|net| net.request(&p, t, LOG_CAP)),
+        "Network.responseReceived" => return session.update_network(|net| net.response(&p, t)),
+        "Network.loadingFinished" | "Network.loadingFailed" => {
+            return session.update_network(|net| net.finished(&p, t));
+        }
+        _ => {}
+    }
     session.data(|data| {
         let log = &mut data.log;
         let push = |q: &mut VecDeque<Value>, v: Value| {
@@ -190,9 +206,6 @@ fn on_cdp_event(tab: i64, method: &str, params: JsValue) {
                 let e = &p["entry"];
                 push(&mut log.console, json!({"ts": t, "level": e["level"], "text": e["text"], "url": e["url"]}));
             }
-            "Network.requestWillBeSent" => log.net.request(&p, t, LOG_CAP),
-            "Network.responseReceived" => log.net.response(&p, t),
-            "Network.loadingFinished" | "Network.loadingFailed" => log.net.finished(&p, t),
             "Network.eventSourceMessageReceived" => {
                 let url = log.net.entries.iter().rev().find(|e| e["id"] == p["requestId"]).map(|e| e["url"].clone()).unwrap_or(Value::Null);
                 push(&mut log.sse, json!({"ts": t, "id": p["requestId"], "url": url, "event": p["eventName"], "data": p["data"]}));
@@ -363,8 +376,13 @@ impl ObservedTab for ChromeTab {
     }
 
     async fn pause(&self, ms: i32) {
-        sleep(ms).await;
+        wait_for_readiness(&self.state, ms).await;
     }
+}
+
+async fn wait_for_readiness(state: &Tab, ms: i32) {
+    // Keep a timer as a fallback for missed browser events and the quiet deadline.
+    let _ = select(state.readiness_notification(), pin!(sleep(ms))).await;
 }
 
 async fn wait_load(tab: i64, load: Load) -> Result<Value, String> {
@@ -757,6 +775,13 @@ impl PageAdapter for ChromePage {
 
     fn network_activity(&self) -> (usize, f64) {
         browser_tab(self.0).map(|state| state.data(|data| data.log.net.activity())).unwrap_or_default()
+    }
+
+    async fn wait_for_stability_change(&self, ms: i32) {
+        match browser_tab(self.0) {
+            Ok(state) => wait_for_readiness(&state, ms).await,
+            Err(_) => sleep(ms).await,
+        }
     }
 
     fn now(&self) -> f64 {

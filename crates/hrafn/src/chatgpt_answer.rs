@@ -2,7 +2,6 @@
 
 use std::time::{Duration, Instant};
 
-const COMPOSER_PAUSE: Duration = Duration::from_millis(300);
 const EARLY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const EARLY_POLL_WINDOW: Duration = Duration::from_secs(1);
 const POLL_INTERVAL: Duration = Duration::from_millis(400);
@@ -63,7 +62,6 @@ pub(crate) fn send(
     }
 
     page.type_prompt(prompt)?;
-    clock.pause(COMPOSER_PAUSE);
     page.submit()?;
 
     let started = clock.elapsed();
@@ -226,7 +224,7 @@ mod tests {
         );
         assert_eq!(result.unwrap(), "Complete");
         let streamed_at = streamed_at.unwrap();
-        assert_eq!(streamed_at - COMPOSER_PAUSE, Duration::from_millis(100));
+        assert_eq!(streamed_at, Duration::from_millis(100));
         assert_eq!(clock.elapsed() - streamed_at, QUIET_PERIOD);
     }
 
@@ -256,7 +254,7 @@ mod tests {
         assert_eq!(chunks, ["Draft", " text"]);
         assert_eq!(
             clock.elapsed(),
-            COMPOSER_PAUSE + EARLY_POLL_INTERVAL * 4 + QUIET_PERIOD
+            EARLY_POLL_INTERVAL * 4 + QUIET_PERIOD
         );
         assert!(page.observations.borrow().is_empty());
     }
@@ -268,7 +266,7 @@ mod tests {
         let timeout = Duration::from_millis(650);
         let result = send(&page, &clock, "fixture prompt", timeout, None);
         assert!(result.unwrap_err().contains("no complete answer"));
-        assert_eq!(clock.elapsed(), COMPOSER_PAUSE + timeout);
+        assert_eq!(clock.elapsed(), timeout);
         let calls = page.calls.borrow();
         assert_eq!(&calls[..4], ["wait", "observe", "type", "submit"]);
         assert_eq!(&calls[4..], ["observe"; 7]);

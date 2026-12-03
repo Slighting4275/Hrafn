@@ -292,7 +292,7 @@ fn benchmark(c: &Ctx<'_>, site: &str, work: &Path, samples: usize) -> Result<(),
         expect_text(c, "#out", "clicked")?;
         Ok(elapsed)
     })?;
-    let chatgpt = format!("{site}/chatgpt");
+    let chatgpt = format!("{site}/chatgpt?send-button");
     open(c, &chatgpt, "ChatGPT")?;
     let mut first_bytes = Vec::with_capacity(samples);
     measure("Stream a fixture chat answer", samples, |sample| {

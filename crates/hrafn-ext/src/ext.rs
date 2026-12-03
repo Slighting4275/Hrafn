@@ -803,7 +803,9 @@ impl PageAdapter for ChromePage {
 
     async fn move_pointer_to(&self, point: &TargetPoint<'_>) -> Result<(f64, f64, String), String> {
         let (x, y, target) = resolve_point(self.0, point).await?;
-        move_pointer(self.0, x, y, PointerMove::Unpressed).await?;
+        browser_tab(self.0)?
+            .with_unbuffered_input(&ChromeDebugger(self.0), move_pointer(self.0, x, y, PointerMove::Unpressed))
+            .await?;
         Ok((x, y, target))
     }
 
@@ -902,7 +904,7 @@ async fn debugger_page_command(r: &Request, tab: i64) -> Result<Value, String> {
         "drag" => {
             let from = TargetPoint::decode(&r.args, "from", "from_at");
             let to = TargetPoint::decode(&r.args, "to", "to_at");
-            browser_tab(tab)?.drag(&ChromeDebugger(tab), async {
+            browser_tab(tab)?.with_unbuffered_input(&ChromeDebugger(tab), async {
                 let (x1, y1, from) = resolve_point(tab, &from).await?;
                 let (x2, y2, to) = resolve_point(tab, &to).await?;
                 let steps = arg(r, "steps").as_u64().unwrap_or(12).clamp(1, 200);

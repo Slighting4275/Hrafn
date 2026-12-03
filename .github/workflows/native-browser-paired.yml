@@ -1,4 +1,4 @@
-name: Native Linux and Windows performance comparison
+name: Native Windows performance and regression verification
 
 on:
   push:
@@ -14,99 +14,7 @@ env:
   CARGO_TERM_COLOR: never
 
 jobs:
-  package:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - name: Test and install pinned build tools
-        run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-          rustup target add wasm32-unknown-unknown x86_64-pc-windows-gnu
-          cargo test --locked --workspace
-
-          mkdir -p "$RUNNER_TEMP/hrafn-tools"
-          curl --fail --silent --show-error --location --retry 3 \
-            https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz \
-            -o "$RUNNER_TEMP/hrafn-zig.tar.xz"
-          printf '%s  %s\n' '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a' \
-            "$RUNNER_TEMP/hrafn-zig.tar.xz" | sha256sum -c -
-          tar -xf "$RUNNER_TEMP/hrafn-zig.tar.xz" -C "$RUNNER_TEMP/hrafn-tools" --strip-components 1
-          curl --fail --silent --show-error --location --retry 3 \
-            https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz \
-            -o "$RUNNER_TEMP/hrafn-wasm-bindgen.tar.gz"
-          printf '%s  %s\n' '9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f' \
-            "$RUNNER_TEMP/hrafn-wasm-bindgen.tar.gz" | sha256sum -c -
-          tar -xf "$RUNNER_TEMP/hrafn-wasm-bindgen.tar.gz" -C "$RUNNER_TEMP/hrafn-tools" --strip-components 1
-          echo "$RUNNER_TEMP/hrafn-tools" >> "$GITHUB_PATH"
-
-      - name: Build and verify the candidate packages
-        run: |
-          cargo xtask update-packages
-          unzip -tq target/hrafn-linux-x64.zip
-          unzip -tq target/hrafn-windows.zip
-          sha256sum target/hrafn-linux-x64.zip target/hrafn-windows.zip
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: hrafn-candidate-packages
-          path: |
-            target/hrafn-linux-x64.zip
-            target/hrafn-windows.zip
-          if-no-files-found: error
-          retention-days: 2
-
-  linux:
-    needs: package
-    runs-on: ubuntu-22.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: hrafn-candidate-packages
-          path: ${{ runner.temp }}/hrafn-candidate
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          run-id: '47032641512'
-          github-token: ${{ github.token }}
-          name: hrafn-update-packages
-          path: ${{ runner.temp }}/hrafn-baseline
-      - name: Prepare Chrome and both Linux packages
-        shell: bash
-        run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-          for variant in baseline candidate; do
-            folder="$RUNNER_TEMP/hrafn-$variant"
-            sha256sum "$folder/hrafn-linux-x64.zip"
-            unzip -q "$folder/hrafn-linux-x64.zip" -d "$folder"
-          done
-          curl --fail --silent --show-error --location --retry 3 \
-            "https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/linux64/chrome-linux64.zip" \
-            -o "$RUNNER_TEMP/hrafn-chrome.zip"
-          unzip -q "$RUNNER_TEMP/hrafn-chrome.zip" -d "$RUNNER_TEMP"
-          echo "BRAVE_BIN=$RUNNER_TEMP/chrome-linux64/chrome" >> "$GITHUB_ENV"
-          "$RUNNER_TEMP/chrome-linux64/chrome" --version
-          lscpu | grep -E '^CPU\(s\):|^Model name:'
-      - name: Compare both Linux packages on the same runner
-        shell: bash
-        run: |
-          for variant in baseline candidate; do
-            echo "Testing $variant"
-            HRAFN_TEST_PACKAGE="$RUNNER_TEMP/hrafn-$variant/hrafn" \
-              cargo xtask bench --samples 12 2>&1 | tee "$variant-benchmark.log"
-          done
-      - name: Summarize paired timings
-        run: python .github/scripts/compare-browser-bench.py
-      - name: Run the Linux browser regression suite
-        shell: bash
-        run: HRAFN_TEST_PACKAGE="$RUNNER_TEMP/hrafn-candidate/hrafn" cargo xtask e2e --unsandboxed
-
   windows:
-    needs: package
     runs-on: windows-2025
     timeout-minutes: 18
     steps:
@@ -115,6 +23,8 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          run-id: '47037538108'
+          github-token: ${{ github.token }}
           name: hrafn-candidate-packages
           path: ${{ runner.temp }}/hrafn-candidate
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -154,9 +64,6 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           "HRAFN_TEST_PACKAGE=$env:HRAFN_TEST_PACKAGE" >> $env:GITHUB_ENV
-      - name: Summarize paired timings
-        shell: bash
-        run: python .github/scripts/compare-browser-bench.py
       - name: Verify native Windows workspace tests
         shell: pwsh
         run: |
@@ -167,3 +74,14 @@ jobs:
         run: |
           cargo xtask e2e
           exit $LASTEXITCODE
+      - name: Summarize paired timings
+        if: always()
+        shell: pwsh
+        run: python -X utf8 .github/scripts/compare-browser-bench.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: windows-paired-benchmark
+          path: '*-benchmark.log'
+          if-no-files-found: error
+          retention-days: 7

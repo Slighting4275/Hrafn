@@ -15,8 +15,14 @@ actions = (
 )
 
 def read_timings(variant):
-    log = Path(f"{variant}-benchmark.log").read_text(encoding="utf-8-sig")
-    return dict(re.findall(r"^(.+?)\s+(\d+\.\d+) ms \(", log, re.MULTILINE))
+    data = Path(f"{variant}-benchmark.log").read_bytes()
+    encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    log = data.decode(encoding, errors="replace")
+    timings = dict(re.findall(r"^(.+?)[ \t]+(\d+\.\d+) ms \(", log, re.MULTILINE))
+    missing = set(actions) - timings.keys()
+    if missing:
+        raise ValueError(f"{variant}: missing {sorted(missing)}; available: {list(timings)}")
+    return timings
 
 baseline = read_timings("baseline")
 candidate = read_timings("candidate")
@@ -24,7 +30,7 @@ rows = ["| Workload | Baseline median | Candidate median | Change |", "| --- | -
 for action in actions:
     before, after = float(baseline[action]), float(candidate[action])
     delta = 100 * (after - before) / before
-    print(f"::notice title={action}::{before:.1f} ms → {after:.1f} ms ({delta:+.1f}%)")
+    print(f"::notice title={action}::{before:.1f} ms to {after:.1f} ms ({delta:+.1f}%)")
     rows.append(f"| {action} | {before:.1f} ms | {after:.1f} ms | {delta:+.1f}% |")
 
 with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:

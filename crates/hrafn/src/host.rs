@@ -5,6 +5,7 @@
 use crate::paths;
 use crate::transport::{Listener, Stream};
 use hrafn_proto::{Request, Response, frame};
+use serde_json::{Value, value::{RawValue, to_raw_value}};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,6 +15,24 @@ use std::time::Duration;
 
 /// How long one command may take inside the browser (page loads, waits).
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(150);
+
+type BrowserReply = Response<Box<RawValue>>;
+
+fn decode_reply(bytes: &[u8]) -> serde_json::Result<BrowserReply> {
+    let mut reply: BrowserReply = serde_json::from_slice(bytes)?;
+    let result = reply.result.get();
+    // The local stream is newline-delimited. Compact browser payloads can be
+    // relayed directly; pretty-printed results still need to fit on one line.
+    if result.as_bytes().contains(&b'\n') || result.as_bytes().contains(&b'\r') {
+        reply.result = to_raw_value(&serde_json::from_str::<Value>(result)?)?;
+    }
+    Ok(reply)
+}
+
+fn relay_error(id: u64, message: impl Into<String>) -> BrowserReply {
+    Response { id, ok: false, result: Box::default(), error: Some(message.into()) }
+}
+
 
 #[derive(Default)]
 struct Pending {
@@ -25,11 +44,11 @@ struct Pending {
 struct Clients {
     closed: bool,
     active: usize,
-    replies: HashMap<u64, Sender<Response>>,
+    replies: HashMap<u64, Sender<BrowserReply>>,
 }
 
 impl Pending {
-    fn register(&self, id: u64, sender: Sender<Response>) -> bool {
+    fn register(&self, id: u64, sender: Sender<BrowserReply>) -> bool {
         let mut clients = self.clients.lock().unwrap();
         if clients.closed {
             return false;
@@ -39,7 +58,7 @@ impl Pending {
         true
     }
 
-    fn deliver(&self, response: Response) {
+    fn deliver(&self, response: BrowserReply) {
         if let Some(sender) = self.clients.lock().unwrap().replies.remove(&response.id) {
             let _ = sender.send(response);
         }
@@ -107,7 +126,7 @@ pub fn run(origin: &str) -> i32 {
             let mut stdin = std::io::stdin().lock();
             loop {
                 match frame::read(&mut stdin) {
-                    Ok(Some(bytes)) => match serde_json::from_slice::<Response>(&bytes) {
+                    Ok(Some(bytes)) => match decode_reply(&bytes) {
                         Ok(resp) => pending.deliver(resp),
                         Err(e) => log(&format!("unreadable message from browser: {e}")),
                     },
@@ -164,17 +183,17 @@ fn serve_client(stream: Stream, pending: Arc<Pending>, out: Arc<Mutex<std::io::S
                     .map_err(|e| e.to_string())
                     .and_then(|b| frame::write(&mut *out.lock().unwrap(), &b).map_err(|e| e.to_string()));
                 let mut resp = match sent {
-                    Err(e) => Response::err(req.id, format!("could not reach the browser: {e}")),
+                    Err(e) => relay_error(req.id, format!("could not reach the browser: {e}")),
                     Ok(()) => match rx.recv_timeout(COMMAND_TIMEOUT) {
                         Ok(response) => response,
-                        Err(mpsc::RecvTimeoutError::Timeout) => Response::err(req.id, "the browser did not answer in time"),
-                        Err(mpsc::RecvTimeoutError::Disconnected) => Response::err(req.id, "the browser closed the connection"),
+                        Err(mpsc::RecvTimeoutError::Timeout) => relay_error(req.id, "the browser did not answer in time"),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => relay_error(req.id, "the browser closed the connection"),
                     },
                 };
                 resp.id = client_id;
                 resp
             }
-            Err(e) => Response::err(0, format!("bad request: {e}")),
+            Err(e) => relay_error(0, format!("bad request: {e}")),
         };
         let mut bytes = serde_json::to_vec(&resp).unwrap_or_default();
         bytes.push(b'\n');

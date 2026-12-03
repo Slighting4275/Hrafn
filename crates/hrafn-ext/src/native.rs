@@ -161,9 +161,11 @@ mod chrome {
                     let result = dispatch(request).await;
                     if let Some((port, response)) =
                         CONNECTION.with_borrow(|connection| connection.reply(origin, result))
-                        && let Ok(message) = serde_json::to_value(response)
+                        && let Ok(encoded) = serde_json::to_string(&response)
+                        && let Ok(message) = js_sys::JSON::parse(&encoded)
                     {
-                        let _ = js::call_sync(&port.0, "postMessage", &to_js(&message));
+                        // Cross into JavaScript once for the complete native message.
+                        let _ = js::call_sync(&port.0, "postMessage", &message);
                     }
                 });
             })

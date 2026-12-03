@@ -216,6 +216,20 @@ fn benchmark(c: &Ctx<'_>, site: &str, work: &Path, samples: usize) -> Result<(),
         Ok(elapsed)
     })?;
 
+    let expression = r#"Array.from({length: 12000}, (_, i) => ({i,role:"item",text:"Row " + i + " • name\nnext line",ids:[i,i+1]}))"#;
+    measure("Copy a large browser reply", samples, |_| {
+        let (elapsed, out) = command(c, &["--json", "eval", expression])?;
+        let rows = parse(&out)?;
+        expect(
+            rows.as_array().is_some_and(|rows| rows.len() == 12000)
+                && rows[0]["text"] == "Row 0 • name\nnext line"
+                && rows[11999]["i"] == 11999
+                && rows[11999]["ids"] == serde_json::json!([11999, 12000]),
+            "the large reply kept its rows, Unicode, and line breaks",
+        )?;
+        Ok(elapsed)
+    })?;
+
     let panel = r#"<section id="bench-panel" aria-label="Read panel"><h2>Read panel</h2><button id="bench-confirm">Confirm</button></section>"#;
     let sibling = "<section><h2>Unrelated heading</h2><button>Unrelated button</button><p>Unrelated description</p></section>";
     let enlarge_page = format!(

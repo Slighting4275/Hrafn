@@ -1,4 +1,4 @@
-name: Native Windows wheel scrolling benchmark
+name: Native Windows accessibility read benchmark
 
 on:
   push:
@@ -60,7 +60,7 @@ jobs:
           path: ${{ runner.temp }}/hrafn-extension
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          run-id: '47010591220'
+          run-id: '47014880509'
           github-token: ${{ github.token }}
           name: hrafn-extension
           path: ${{ runner.temp }}/hrafn-baseline-extension
@@ -94,17 +94,17 @@ jobs:
             $round++
             $module = if ($variant -eq 'baseline') { 'hrafn-baseline-extension' } else { 'hrafn-extension' }
             Copy-Item (Join-Path $env:RUNNER_TEMP "$module/*") $extension -Force
-            $log = "$variant-wheel.log"
+            $log = "$variant-accessibility.log"
             Write-Host "Round $round $variant"
-            cargo xtask bench --samples 20 2>&1 | Tee-Object -FilePath $log
+            cargo xtask bench --samples 12 2>&1 | Tee-Object -FilePath $log
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $match = Select-String -Path $log -Pattern '^Scroll a page with the wheel\s+([0-9.]+) ms'
-            if (!$match) { throw "Wheel measurement missing from $log" }
+            $match = Select-String -Path $log -Pattern '^Read a small accessibility subtree\s+([0-9.]+) ms'
+            if (!$match) { throw "Scoped read measurement missing from $log" }
             $milliseconds = [double]$match.Matches[0].Groups[1].Value
             if ($variant -eq 'baseline') {
               $baseline = $milliseconds
-            } elseif ($milliseconds -gt [math]::Min(225, 0.75 * $baseline)) {
-              throw "Wheel median $milliseconds ms exceeded the budget set by the baseline of $baseline ms"
+            } elseif ($milliseconds -gt [math]::Min(180, 0.6 * $baseline)) {
+              throw "Scoped read median $milliseconds ms exceeded the budget set by the baseline of $baseline ms"
             }
           }
       - name: Run the Windows browser regression suite

@@ -114,18 +114,7 @@ fn benchmark(c: &Ctx<'_>, site: &str, work: &Path, samples: usize) -> Result<(),
     measure("Confirm 65 ms of network quiet", samples, |sample| {
         let request = format!("fetch('/api/data?bench={sample}').then(response => response.text())");
         command(c, &["eval", &request])?;
-        let (elapsed, out) = command(c, &["wait-stable", "--ms", "65", "--timeout", "500"])
-            .inspect_err(|_| {
-                for args in [
-                    &["--json", "net", "log", "--filter", "hrafn-debug-pending"][..],
-                    &["net", "log", "--limit", "25"],
-                    &["eval", "JSON.stringify(performance.getEntriesByType('resource').map(({name,responseEnd}) => [name,responseEnd]))"],
-                    &["wait-stable", "--ms", "65", "--timeout", "1500"],
-                ] {
-                    let (_, out, error) = c.h(args);
-                    eprintln!("quiet fixture {}: {}{}", args[0], out.trim(), error.trim());
-                }
-            })?;
+        let (elapsed, out) = command(c, &["wait-stable", "--ms", "65", "--timeout", "500"])?;
         expect(out.contains("stable"), "the page stabilized")?;
         Ok(elapsed)
     })?;

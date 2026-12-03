@@ -1,4 +1,4 @@
-name: Same-runner Windows performance comparison
+name: Native Windows performance and network regression
 
 on:
   push:
@@ -14,7 +14,34 @@ env:
   CARGO_TERM_COLOR: never
 
 jobs:
+  extension:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build the fixed extension
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustup target add wasm32-unknown-unknown
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz \
+            -o "$RUNNER_TEMP/wasm-bindgen.tar.gz"
+          printf '%s  %s\n' '9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f' \
+            "$RUNNER_TEMP/wasm-bindgen.tar.gz" | sha256sum -c -
+          tar -xf "$RUNNER_TEMP/wasm-bindgen.tar.gz" --strip-components 1 -C "$RUNNER_TEMP"
+          cargo build --locked --release -p hrafn-ext --target wasm32-unknown-unknown
+          "$RUNNER_TEMP/wasm-bindgen" target/wasm32-unknown-unknown/release/hrafn_ext.wasm \
+            --target web --no-typescript --out-dir "$RUNNER_TEMP/hrafn-extension"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hrafn-extension
+          path: ${{ runner.temp }}/hrafn-extension/
+          if-no-files-found: error
+          retention-days: 2
   paired:
+    needs: extension
     runs-on: windows-2025
     timeout-minutes: 12
     steps:
@@ -25,32 +52,28 @@ jobs:
         with:
           run-id: '47006750646'
           github-token: ${{ github.token }}
-          pattern: hrafn-win64-package-*
+          name: hrafn-win64-package-candidate
           path: ${{ runner.temp }}/hrafn-paired
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: hrafn-extension
-          run-id: '47008927471'
-          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/hrafn-extension
-      - name: Prepare both packages and the shared browser
+      - name: Prepare the fixed package and matching browser
         shell: pwsh
         run: |
           rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $packages = Join-Path $env:RUNNER_TEMP 'hrafn-paired'
-          foreach ($build in @('baseline', 'candidate')) {
-            $folder = Join-Path $packages "hrafn-win64-package-$build"
-            $zip = Join-Path $folder 'hrafn-windows.zip'
-            Get-FileHash $zip -Algorithm SHA256
-            Expand-Archive $zip $folder
-          }
-
-          foreach ($build in @('baseline', 'candidate')) {
-            Copy-Item (Join-Path $env:RUNNER_TEMP 'hrafn-extension/*') `
-              (Join-Path $packages "hrafn-win64-package-$build/hrafn/extension") -Force
-          }
+          $zip = Join-Path $packages 'hrafn-windows.zip'
+          Get-FileHash $zip -Algorithm SHA256
+          Expand-Archive $zip $packages
+          $package = Join-Path $packages 'hrafn'
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'hrafn-extension/*') `
+            (Join-Path $package 'extension') -Force
+          & (Join-Path $package 'hrafn.exe') setup --install-only
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "HRAFN_TEST_PACKAGE=$package" >> $env:GITHUB_ENV
           $chromeZip = Join-Path $env:RUNNER_TEMP 'hrafn-chrome.zip'
           Invoke-WebRequest -Uri "https://storage.googleapis.com/chrome-for-testing-public/$env:CHROME_VERSION/win64/chrome-win64.zip" -OutFile $chromeZip
           Expand-Archive $chromeZip $env:RUNNER_TEMP
@@ -58,17 +81,16 @@ jobs:
           (Get-Item $browser).VersionInfo.ProductVersion
           "BRAVE_BIN=$browser" >> $env:GITHUB_ENV
           Get-CimInstance Win32_Processor | Select-Object Name, NumberOfLogicalProcessors
-      - name: Alternate builds on the same Windows machine
+      - name: Repeat the workload that exposed the stale request
         shell: pwsh
         run: |
-          $packages = Join-Path $env:RUNNER_TEMP 'hrafn-paired'
-          $round = 0
-          foreach ($build in @('candidate', 'baseline', 'baseline', 'candidate', 'candidate', 'baseline')) {
-            $round++
-            $env:HRAFN_TEST_PACKAGE = Join-Path $packages "hrafn-win64-package-$build/hrafn"
-            & (Join-Path $env:HRAFN_TEST_PACKAGE 'hrafn.exe') setup --install-only
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            Write-Host "Round $round $build"
+          for ($round = 1; $round -le 8; $round++) {
+            Write-Host "Fixed candidate round $round"
             cargo xtask bench --samples 20
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+      - name: Run the Windows browser regression suite
+        shell: pwsh
+        run: |
+          cargo xtask e2e
+          exit $LASTEXITCODE

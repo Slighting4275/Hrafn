@@ -13,15 +13,6 @@ impl NetworkLog {
         (self.pending.len(), self.last_activity)
     }
 
-    pub(crate) fn pending_entries(&self) -> Value {
-        json!({
-            "ids": self.pending,
-            "log": self.entries.iter().filter(|entry|
-                entry["id"].as_str().is_some_and(|id| self.pending.contains(id))
-            ).collect::<Vec<_>>()
-        })
-    }
-
     pub(crate) fn reset_session(&mut self) {
         self.pending.clear();
         self.last_activity = 0.0;
@@ -50,7 +41,7 @@ impl NetworkLog {
             self.entries.pop_front();
         }
         self.entries.push_back(json!({
-            "ts": time, "id": id, "loader": event["loaderId"], "frame": event["frameId"], "method": request["method"], "url": request["url"], "type": event["type"], "status": null,
+            "ts": time, "id": id, "method": request["method"], "url": request["url"], "type": event["type"], "status": null,
         }));
 
         // Extension-injected resources can appear here without a terminal event.

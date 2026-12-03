@@ -949,9 +949,6 @@ async fn debugger_page_command(r: &Request, tab: i64) -> Result<Value, String> {
             let clear = arg(r, "clear").as_bool().unwrap_or(false) || arg(r, "action") == "clear";
             Ok(browser_tab(tab)?.data(|data| {
                 let log = &mut data.log;
-                if r.cmd == "net" && filter.as_deref() == Some("hrafn-debug-pending") {
-                    return log.net.pending_entries();
-                }
                 let q = match r.cmd.as_str() {
                     "console" => &mut log.console,
                     "sse" => &mut log.sse,

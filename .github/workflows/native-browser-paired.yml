@@ -14,7 +14,8 @@ env:
   CARGO_TERM_COLOR: never
 
 jobs:
-  linux:
+  package:
+    name: Rebuild the changed extension and verify both packages
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
@@ -23,8 +24,50 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          run-id: "47045275781"
+          run-id: '47045275781'
           github-token: ${{ github.token }}
+          name: hrafn-candidate-packages
+          path: ${{ runner.temp }}/hrafn-previous
+      - name: Test, build, and package the changed WebAssembly
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustup target add wasm32-unknown-unknown
+          cargo test --locked -p hrafn-ext
+          cargo build --locked --release -p hrafn-ext --target wasm32-unknown-unknown
+
+          mkdir -p "$RUNNER_TEMP/hrafn-tools"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz \
+            -o "$RUNNER_TEMP/hrafn-wasm-bindgen.tar.gz"
+          printf '%s  %s\n' '9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f' \
+            "$RUNNER_TEMP/hrafn-wasm-bindgen.tar.gz" | sha256sum -c -
+          tar -xf "$RUNNER_TEMP/hrafn-wasm-bindgen.tar.gz" -C "$RUNNER_TEMP/hrafn-tools" --strip-components 1
+
+          "$RUNNER_TEMP/hrafn-tools/wasm-bindgen" \
+            target/wasm32-unknown-unknown/release/hrafn_ext.wasm \
+            --target web --no-typescript --out-dir "$RUNNER_TEMP/hrafn-extension"
+          python3 .github/scripts/repack-benchmark-extension.py \
+            "$RUNNER_TEMP/hrafn-previous" "$RUNNER_TEMP/hrafn-extension"
+          sha256sum hrafn-linux-x64.zip hrafn-windows.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hrafn-candidate-packages
+          path: |
+            hrafn-linux-x64.zip
+            hrafn-windows.zip
+          if-no-files-found: error
+          retention-days: 2
+
+  linux:
+    needs: package
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
           name: hrafn-candidate-packages
           path: ${{ runner.temp }}/hrafn-candidate
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -73,6 +116,7 @@ jobs:
           retention-days: 7
 
   windows:
+    needs: package
     runs-on: windows-2025
     timeout-minutes: 18
     steps:
@@ -81,8 +125,6 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          run-id: "47045275781"
-          github-token: ${{ github.token }}
           name: hrafn-candidate-packages
           path: ${{ runner.temp }}/hrafn-candidate
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4

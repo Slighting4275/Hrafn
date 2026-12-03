@@ -151,6 +151,8 @@ pub fn start(page_action: Function, main_eval: Option<Function>) {
 }
 
 async fn handle(request: Request) -> Result<NativeValue, String> {
+    let discard_eval_result =
+        request.cmd == "eval" && arg(&request, "discard_result").as_bool() == Some(true);
     if request.cmd == "eval" && has_debugger() {
         // An attached session already has a target. Tab lifetime events clear
         // it, so consecutive evaluations can avoid a redundant tabs.get.
@@ -159,12 +161,19 @@ async fn handle(request: Request) -> Result<NativeValue, String> {
             None => target_tab(&request).await?,
         };
         let reply = evaluate(tab, &arg_str(&request, "code")?).await?;
+        // Keep the normal evaluation so rejected promises and results that
+        // Chrome cannot return by value still fail. Quiet plans only need
+        // the outcome, so skip forwarding a successful value to the host.
+        if discard_eval_result && get(&reply, "exceptionDetails").is_undefined() {
+            return Ok(NativeValue::Json(Value::Null));
+        }
         if let Some(value) = browser_eval_value(&reply) {
             return Ok(NativeValue::Browser(value));
         }
         return decode_eval(reply).map(NativeValue::Json);
     }
-    dispatch(&request).await.map(NativeValue::Json)
+    let value = dispatch(&request).await?;
+    Ok(NativeValue::Json(if discard_eval_result { Value::Null } else { value }))
 }
 
 // ------------------------------------------------------------------ events

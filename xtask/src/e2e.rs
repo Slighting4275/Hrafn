@@ -736,6 +736,22 @@ fn plan_replay(c: &mut Ctx<'_>, site: &str, work: &Path) {
         c.failures.push("quiet replay".into());
     }
     c.check("single-quoted replay sets the intended value", &["eval", "document.body.dataset.note"], |o| o.trim() == "fixture secret");
+    std::fs::write(&plan, concat!(
+        "eval 'Promise.resolve().then(() => (window.quietStep = \"1\", {text: \"unused\"}))'\n",
+        "eval 'Promise.reject(new Error(\"fixture rejection\"))'\n",
+        "eval '(() => { const value = {}; value.self = value; return value; })()'\n",
+        "eval 'window.quietStep += \"4\"'\n",
+    )).unwrap();
+    let (ok, out, err) = c.h(&["run", &plan_s, "--quiet", "--keep-going"]);
+    if !ok && out.trim() == "FAIL line 2\nFAIL line 3\n2 passed, 2 failed" && err.is_empty() {
+        eprintln!("PASS quiet replay preserves rejected promises and cyclic reply errors");
+    } else {
+        eprintln!("FAIL quiet replay evaluation errors: {out}{err}");
+        c.failures.push("quiet replay evaluation errors".into());
+    }
+    c.check("quiet replay awaits its promise and keeps going in order", &["eval", "window.quietStep"], |o| o.trim() == "14");
+    std::fs::write(&plan, "eval 'String.fromCharCode(72, 105)'\n").unwrap();
+    c.check("verbose replay still prints the eval result", &["run", &plan_s], |o| o.contains("(Hi)\n1 passed, 0 failed"));
     std::fs::write(&plan, "eval \"fixture secret\n").unwrap();
     let (ok, out, err) = c.h(&["run", &plan_s, "--quiet"]);
     if !ok && out.trim() == "FAIL line 1\n0 passed, 1 failed" && err.is_empty() {

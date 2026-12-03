@@ -284,6 +284,17 @@ fn benchmark(c: &Ctx<'_>, site: &str, work: &Path, samples: usize) -> Result<(),
     })?;
 
     let expression = r#"Array.from({length: 12000}, (_, i) => ({i,role:"item",text:"Row " + i + " • name\nnext line",ids:[i,i+1]}))"#;
+    let quiet_eval = format!("(window.quietCount += 1, {expression})");
+    std::fs::write(plan, format!("eval {}\n", serde_json::json!(quiet_eval)))
+        .map_err(|error| format!("write quiet eval fixture: {error}"))?;
+    measure("Replay an eval with a large unused reply", samples, |_| {
+        command(c, &["eval", "window.quietCount = 0"])?;
+        let (elapsed, out) = command(c, &["run", plan, "--quiet"])?;
+        expect(out == "1 passed, 0 failed", "quiet replay reports success")?;
+        let (_, count) = command(c, &["eval", "window.quietCount"])?;
+        expect(count == "1", "the quiet evaluation ran exactly once")?;
+        Ok(elapsed)
+    })?;
     let mut reply_bytes = 0;
     measure("Copy a large browser reply", samples, |_| {
         let (elapsed, out) = command(c, &["--json", "eval", expression])?;

@@ -408,7 +408,7 @@ fn run_plan(rest: &[String], tab: Option<i64>) -> i32 {
         }
     };
     use crate::plan::StepOutcome;
-    let summary = crate::plan::replay(&text, tab, keep_going, |n, line, outcome| match outcome {
+    let summary = crate::plan::replay(&text, tab, keep_going, quiet, |n, line, outcome| match outcome {
         StepOutcome::Applied(_) if quiet => {}
         StepOutcome::Applied(msg) => {
             println!("ok   line {n}: {}  ({})", line.trim(), msg.lines().next().unwrap_or(""));

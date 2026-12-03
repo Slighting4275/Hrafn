@@ -225,7 +225,6 @@ pub fn install_program(src: &Path, dst: &Path) {
     eprintln!("installed {}", dst.display());
 }
 
-#[cfg(any(windows, test))]
 fn copy_extension(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {

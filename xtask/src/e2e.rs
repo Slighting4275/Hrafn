@@ -262,8 +262,6 @@ fn run_with_fixture(
             return 2;
         }
     };
-    #[cfg(unix)]
-    crate::compile();
     let (brave, program, base) = match fixture_config(unsandboxed) {
         Ok(config) => config,
         Err(error) => {
@@ -305,9 +303,17 @@ fn run_with_fixture(
 fn fixture_config(unsandboxed: bool) -> Result<(String, Option<PathBuf>, PathBuf), String> {
     // Sandboxed runs use the installed host. Direct runs copy each freshly
     // built artifact into the private work directory.
+    let package = std::env::var_os("HRAFN_TEST_PACKAGE").map(PathBuf::from);
+    if let Some(package) = &package {
+        if !unsandboxed || !package.is_dir() {
+            return Err("Linux package testing needs an extracted HRAFN_TEST_PACKAGE and unsandboxed mode".into());
+        }
+    } else {
+        crate::compile();
+    }
     let (brave, program) = if unsandboxed {
         let b = std::env::var("BRAVE_BIN").unwrap_or_else(|_| "/opt/brave-bin/brave".into());
-        (b, None)
+        (b, package)
     } else {
         if !crate::system_host_current() {
             return Err(format!(

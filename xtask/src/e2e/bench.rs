@@ -196,8 +196,8 @@ fn benchmark(c: &Ctx<'_>, site: &str, work: &Path, samples: usize) -> Result<(),
     std::fs::write(&settle, script).map_err(|error| format!("write response fixture: {error}"))?;
     let settle = settle.to_str().ok_or("fixture plan path is not UTF-8")?;
     measure("Replay with a pending response", samples, |_| {
-        let (elapsed, out) = command(c, &["run", settle, "--quiet"])?;
-        expect(out == "3 passed, 0 failed", "the plan waited for the complete response")?;
+        let (elapsed, out) = command(c, &["run", settle])?;
+        expect(out.ends_with("3 passed, 0 failed"), "the plan waited for the complete response")?;
         Ok(elapsed)
     })?;
 
@@ -400,8 +400,9 @@ fn command(c: &Ctx<'_>, args: &[&str]) -> Result<(Duration, String), String> {
         Ok((elapsed, stdout.trim().to_owned()))
     } else {
         Err(format!(
-            "hrafn {} failed: {}",
+            "hrafn {} failed: {} {}",
             args.join(" "),
+            stdout.trim(),
             stderr.trim()
         ))
     }

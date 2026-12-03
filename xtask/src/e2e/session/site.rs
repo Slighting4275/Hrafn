@@ -86,7 +86,7 @@ pub(super) fn serve_chromium(server: &Server) {
                         .and_then(|_| writer.flush()).is_ok()
                         && stopped.recv_timeout(delay) == Err(mpsc::RecvTimeoutError::Timeout)
                     {
-                        let _ = writer.write_all(last.as_bytes());
+                        let _ = writer.write_all(last.as_bytes()).and_then(|_| writer.flush());
                     }
                 });
                 held_responses.retain(|(_, worker)| !worker.is_finished());

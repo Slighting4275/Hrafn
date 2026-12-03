@@ -8,7 +8,7 @@
 //! keys Enter
 //! ```
 
-use crate::cli::call;
+use crate::cli::Session;
 use crate::command::{self, Command, Context, ReplayEffect};
 use hrafn_proto::command::WaitStable;
 use serde_json::Value;
@@ -144,9 +144,10 @@ pub(crate) fn replay(
     mut report: impl FnMut(usize, &str, StepOutcome),
 ) -> ReplaySummary {
     let mut summary = ReplaySummary::default();
+    let mut session = Session::default();
     for (index, line) in text.lines().enumerate() {
         let outcome = match split(line) {
-            Ok(Some(words)) => match apply_step(&words, &mut tab) {
+            Ok(Some(words)) => match apply_step(&mut session, &words, &mut tab) {
                 Ok(message) => StepOutcome::Applied(message),
                 Err(error) => StepOutcome::Failed(error),
             },
@@ -167,7 +168,7 @@ pub(crate) fn replay(
     summary
 }
 
-fn apply_step(words: &[String], tab: &mut Option<i64>) -> Result<String, String> {
+fn apply_step(session: &mut Session, words: &[String], tab: &mut Option<i64>) -> Result<String, String> {
     let request = match command::interpret(&words[0], &words[1..], Context::Plan)? {
         Command::Wait(ms) => {
             std::thread::sleep(Duration::from_millis(ms));
@@ -175,7 +176,7 @@ fn apply_step(words: &[String], tab: &mut Option<i64>) -> Result<String, String>
         }
         Command::Browser(request) => request,
     };
-    let response = call(request.name, request.args, *tab)?;
+    let response = session.call(request.name, request.args, *tab)?;
     if !response.ok {
         return Err(response.error.unwrap_or_else(|| "failed".into()));
     }
@@ -194,7 +195,7 @@ fn apply_step(words: &[String], tab: &mut Option<i64>) -> Result<String, String>
         }
     };
     if settle {
-        let settled = call(WaitStable::NAME, WaitStable::args(Some(300), Some(8000)), *tab).and_then(|response| {
+        let settled = session.call(WaitStable::NAME, WaitStable::args(Some(300), Some(8000)), *tab).and_then(|response| {
             if response.ok {
                 Ok(())
             } else {

@@ -29,11 +29,26 @@ fn run_plan(
     run_cli(&args, plan, replies)
 }
 
+enum ScriptedReply {
+    Send(Result<Value, &'static str>),
+    Disconnect,
+}
+
 fn run_cli(
     args: &[&str],
     input: &str,
     replies: impl IntoIterator<Item = Result<Value, &'static str>>,
 ) -> (Output, Vec<Request>) {
+    let (output, requests, _) =
+        run_cli_counted(args, input, replies.into_iter().map(ScriptedReply::Send));
+    (output, requests)
+}
+
+fn run_cli_counted(
+    args: &[&str],
+    input: &str,
+    replies: impl IntoIterator<Item = ScriptedReply>,
+) -> (Output, Vec<Request>, usize) {
     static RUNS: AtomicUsize = AtomicUsize::new(0);
     let name = format!(
         "hrafn-replay-{}-{}",
@@ -50,30 +65,37 @@ fn run_cli(
     };
     let mut listener = Listener::bind(&socket).unwrap();
     let pending: VecDeque<_> = replies.into_iter().collect();
-    let state = Arc::new(Mutex::new((pending, Vec::<Request>::new())));
+    let state = Arc::new(Mutex::new((pending, Vec::<Request>::new(), 0)));
 
-    // The fake host answers each CLI connection with the next scripted reply. It
-    // blocks in accept once the CLI is done; the thread ends with the test process.
+    // Like the real host, the peer serves successive requests on each connection.
     let host = state.clone();
     std::thread::spawn(move || {
-        while let Ok(mut stream) = listener.accept() {
+        while let Ok(stream) = listener.accept() {
+            host.lock().unwrap().2 += 1;
             #[cfg(unix)]
             stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut reader = BufReader::new(stream);
             let mut line = String::new();
-            if BufReader::new(&stream).read_line(&mut line).is_err() || line.is_empty() {
-                continue;
+            while reader.read_line(&mut line).is_ok_and(|bytes| bytes > 0) {
+                let request: Request = serde_json::from_str(&line).unwrap();
+                let id = request.id;
+                let mut state = host.lock().unwrap();
+                state.1.push(request);
+                let next = state.0.pop_front();
+                drop(state);
+                let reply = match next {
+                    Some(ScriptedReply::Send(Ok(result))) => Response::ok(id, result),
+                    Some(ScriptedReply::Send(Err(error))) => Response::err(id, error),
+                    Some(ScriptedReply::Disconnect) => break,
+                    None => Response::err(id, "unexpected command"),
+                };
+                let mut bytes = serde_json::to_vec(&reply).unwrap();
+                bytes.push(b'\n');
+                if reader.get_mut().write_all(&bytes).is_err() {
+                    break;
+                }
+                line.clear();
             }
-            let request: Request = serde_json::from_str(&line).unwrap();
-            let mut state = host.lock().unwrap();
-            let reply = match state.0.pop_front().unwrap_or(Err("unexpected command")) {
-                Ok(result) => Response::ok(request.id, result),
-                Err(error) => Response::err(request.id, error),
-            };
-            state.1.push(request);
-            drop(state);
-            let mut bytes = serde_json::to_vec(&reply).unwrap();
-            bytes.push(b'\n');
-            let _ = stream.write_all(&bytes);
         }
     });
 
@@ -101,12 +123,62 @@ fn run_cli(
         std::thread::sleep(Duration::from_millis(5));
     }
     let output = cli.wait_with_output().unwrap();
-    let (pending, requests) = std::mem::take(&mut *state.lock().unwrap());
+    let (pending, requests, connections) = std::mem::take(&mut *state.lock().unwrap());
     assert!(
         pending.is_empty(),
         "CLI ended before all scripted replies were used"
     );
-    (output, requests)
+    (output, requests, connections)
+}
+
+#[test]
+fn replay_reuses_one_connection() {
+    let (output, requests, connections) = run_cli_counted(
+        &["run", "-", "--quiet"],
+        "eval 1\neval 2\n",
+        [ScriptedReply::Send(Ok(json!(1))), ScriptedReply::Send(Ok(json!(2)))],
+    );
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"2 passed, 0 failed\n");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(connections, 1);
+}
+
+#[test]
+fn replay_reconnects_for_the_next_step_without_repeating_the_lost_request() {
+    let (output, requests, connections) = run_cli_counted(
+        &["run", "-", "--quiet", "--keep-going"],
+        "eval 1\neval 2\neval 3\n",
+        [
+            ScriptedReply::Send(Ok(json!(1))),
+            ScriptedReply::Disconnect,
+            ScriptedReply::Send(Ok(json!(3))),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"FAIL line 2\n2 passed, 1 failed\n");
+    assert_eq!(
+        requests.iter().map(|request| request.args["code"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["1", "2", "3"]
+    );
+    assert_eq!(connections, 2);
+}
+
+#[test]
+fn site_command_reuses_the_connection_that_resolved_the_tab() {
+    let (output, requests, connections) = run_cli_counted(
+        &["chatgpt", "read"],
+        "",
+        [
+            ScriptedReply::Send(Ok(json!({"id": 9, "url": "https://chatgpt.com/"}))),
+            ScriptedReply::Send(Ok(json!({"last": "Fixture answer"}))),
+        ],
+    );
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"Fixture answer\n");
+    assert_eq!(requests[0].cmd, "current_tab");
+    assert_eq!(requests[1].tab, Some(9));
+    assert_eq!(connections, 1);
 }
 
 #[test]

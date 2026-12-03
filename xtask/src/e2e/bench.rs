@@ -227,6 +227,25 @@ fn benchmark(c: &Ctx<'_>, site: &str, work: &Path, samples: usize) -> Result<(),
         Ok(elapsed)
     })?;
 
+    let replay = work.join("replay-many.plan");
+    let steps = 100;
+    let script: String = (0..steps)
+        .map(|step| format!(
+            "eval window.replayCount = window.replayCount === {step} ? {} : -1\n",
+            step + 1
+        ))
+        .collect();
+    std::fs::write(&replay, script).map_err(|error| format!("write replay fixture: {error}"))?;
+    let replay = replay.to_str().ok_or("replay fixture path is not UTF-8")?;
+    measure("Replay 100 browser commands", samples, |_| {
+        command(c, &["eval", "window.replayCount = 0"])?;
+        let (elapsed, out) = command(c, &["run", replay, "--quiet"])?;
+        expect(out == "100 passed, 0 failed", "all replay steps succeeded")?;
+        let (_, count) = command(c, &["eval", "window.replayCount"])?;
+        expect(count == "100", "replay commands ran in order and exactly once")?;
+        Ok(elapsed)
+    })?;
+
     let panel = r#"<section id="bench-panel" aria-label="Read panel"><h2>Read panel</h2><button id="bench-confirm">Confirm</button></section>"#;
     let sibling = "<section><h2>Unrelated heading</h2><button>Unrelated button</button><p>Unrelated description</p></section>";
     let enlarge_page = format!(

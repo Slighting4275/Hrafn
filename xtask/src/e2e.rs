@@ -213,6 +213,19 @@ impl Ctx<'_> {
     }
 }
 
+fn tree_preview(tree: &str, max: usize) -> String {
+    let mut prefix = String::new();
+    for line in tree.lines() {
+        if prefix.len() + line.len() + 1 > max {
+            prefix.push_str("… (truncated; use --max-chars or read <ref> for a part of the page)");
+            return prefix;
+        }
+        prefix.push_str(line);
+        prefix.push('\n');
+    }
+    prefix.trim_end().to_owned()
+}
+
 fn extension_frame_fixture(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join("manifest.json"), serde_json::json!({
@@ -411,6 +424,10 @@ fn page_commands(c: &mut Ctx<'_>, site: &str, work: &Path) {
     c.check("reload", &["reload"], |o| o.contains("Hrafn test page"));
     c.check("wait-stable", &["wait-stable"], |o| o.contains("stable"));
     let tree = c.check("read tree", &["read", "--tree-only"], |o| o.contains("heading \"Hrafn test\"") && o.contains("button \"Press me\""));
+    let preview = tree_preview(&tree, 256);
+    c.check("bounded read preserves the outline and refs", &["read", "--tree-only", "--max-chars", "256"], |o| {
+        o.trim_end() == preview
+    });
     c.check("scoped tree keeps the accessible name and value", &["read", "#name", "--tree-only"], |o| {
         o.contains(r#"textbox "Your name" (value="old") [e1]"#)
     });

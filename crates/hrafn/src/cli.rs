@@ -7,6 +7,7 @@ use hrafn_proto::browsers::{BROWSERS, Browser};
 use hrafn_proto::command::Click;
 use hrafn_proto::{HOST_NAME, Request, Response};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
 
@@ -147,8 +148,9 @@ pub fn run(args: Vec<String>) -> i32 {
         "run" | "replay" => run_plan(rest, tab),
         "ocr" => ocr_cmd(rest.to_vec(), tab, raw_json),
         "chatgpt" | "linkedin" | "gdocs" => {
+            let session = RefCell::new(Session::default());
             let rpc = |c: &str, a: Value, t: Option<i64>| -> Result<Value, String> {
-                let r = call(c, a, t)?;
+                let r = session.borrow_mut().call(c, a, t)?;
                 if r.ok { Ok(r.result) } else { Err(r.error.unwrap_or_else(|| "failed".into())) }
             };
             let res = match cmd.as_str() {
@@ -176,27 +178,63 @@ const NOT_CONNECTED: &str = "No browser is connected to Hrafn.\n\
   Check that the Hrafn extension is loaded and enabled in your browser's extensions page\n\
   (click its reload arrow), then try again. `hrafn doctor` shows details.";
 
+/// A lazy local connection for one CLI invocation, with one outstanding request at a time.
+#[derive(Default)]
+pub(crate) struct Session {
+    client: Option<BufReader<transport::Client>>,
+}
+
+impl Session {
+    pub(crate) fn call(
+        &mut self,
+        cmd: &str,
+        args: Value,
+        tab: Option<i64>,
+    ) -> Result<Response, String> {
+        let client = match &mut self.client {
+            Some(client) => client,
+            None => {
+                let client = transport::connect_first(&paths::client_sockets(), Duration::from_secs(2))
+                    .map_err(|_| NOT_CONNECTED.to_string())?;
+                self.client.insert(BufReader::new(client))
+            }
+        };
+        let response = exchange(client, cmd, args, tab, Duration::from_secs(160));
+        // A transport failure can leave an unread reply or an action that already ran.
+        // Drop the stream so a later command can reconnect without replaying this one.
+        if response.is_err() {
+            self.client = None;
+        }
+        response
+    }
+}
+
 pub(crate) fn call(cmd: &str, args: Value, tab: Option<i64>) -> Result<Response, String> {
-    let client = transport::connect_first(&paths::client_sockets(), Duration::from_secs(2))
-        .map_err(|_| NOT_CONNECTED.to_string())?;
-    exchange(client, cmd, args, tab, Duration::from_secs(160))
+    Session::default().call(cmd, args, tab)
 }
 
 /// Setup probes briefly and skips any busy pipe until its next poll.
 pub(crate) fn probe_status(endpoints: &[std::path::PathBuf], timeout: Duration) -> Result<Response, String> {
     let client = transport::connect_first(endpoints, Duration::ZERO)
         .map_err(|_| NOT_CONNECTED.to_string())?;
-    exchange(client, "status", json!({}), None, timeout)
+    exchange(&mut BufReader::new(client), "status", json!({}), None, timeout)
 }
 
-fn exchange(mut client: transport::Client, cmd: &str, args: Value, tab: Option<i64>, timeout: Duration) -> Result<Response, String> {
-    transport::set_timeout(&mut client, timeout).map_err(|e| format!("could not set command timeout: {e}"))?;
+fn exchange(
+    client: &mut BufReader<transport::Client>,
+    cmd: &str,
+    args: Value,
+    tab: Option<i64>,
+    timeout: Duration,
+) -> Result<Response, String> {
+    transport::set_timeout(client.get_mut(), timeout)
+        .map_err(|e| format!("could not set command timeout: {e}"))?;
     let req = Request { id: 1, cmd: cmd.into(), args, tab };
     let mut line = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
     line.push(b'\n');
-    client.write_all(&line).map_err(|e| format!("could not send: {e}"))?;
+    client.get_mut().write_all(&line).map_err(|e| format!("could not send: {e}"))?;
     let mut reply = String::new();
-    BufReader::new(client).read_line(&mut reply).map_err(|e| format!("no reply: {e}"))?;
+    client.read_line(&mut reply).map_err(|e| format!("no reply: {e}"))?;
     if reply.is_empty() {
         return Err(NOT_CONNECTED.into());
     }
@@ -372,6 +410,7 @@ fn ocr_cmd(mut r: Vec<String>, tab: Option<i64>, raw_json: bool) -> i32 {
     if let Some(bad) = r.iter().find(|a| a.starts_with("--")) {
         return fail(format!("unknown option {bad} (see `hrafn help`)"));
     }
+    let mut session = Session::default();
     // An image file: no browser needed, positions are image pixels.
     let (bytes, dpr, origin, from_file) = if let Some(file) = r.first() {
         match std::fs::read(file) {
@@ -379,7 +418,7 @@ fn ocr_cmd(mut r: Vec<String>, tab: Option<i64>, raw_json: bool) -> i32 {
             Err(e) => return fail(format!("could not read {file}: {e}")),
         }
     } else {
-        let resp = match call("screenshot", json!({ "target": target, "full": full }), tab) {
+        let resp = match session.call("screenshot", json!({ "target": target, "full": full }), tab) {
             Ok(r) if r.ok => r.result,
             Ok(r) => return fail(r.error.unwrap_or_default()),
             Err(e) => return fail(e),
@@ -414,7 +453,7 @@ fn ocr_cmd(mut r: Vec<String>, tab: Option<i64>, raw_json: bool) -> i32 {
         };
         let (x, y) = place(b);
         if click_text.is_some() {
-            return match call(Click::NAME, Click::at([x, y]), tab) {
+            return match session.call(Click::NAME, Click::at([x, y]), tab) {
                 Ok(r) if r.ok => {
                     println!("clicked \"{q}\" at {x},{y} (line: {})", lines[i].text);
                     0

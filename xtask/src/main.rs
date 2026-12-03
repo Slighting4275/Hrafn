@@ -116,6 +116,25 @@ pub fn dist_firefox() -> PathBuf {
 
 pub fn build() {
     compile();
+    package_addons();
+}
+
+fn compile() {
+    compile_native();
+    compile_extension();
+}
+
+fn compile_native() {
+    run(Command::new("cargo").current_dir(root()).args(["build", "--locked", "--release", "-p", "hrafn"]));
+}
+
+fn compile_extension() {
+    run(Command::new("cargo")
+        .current_dir(root())
+        .args(["build", "--locked", "--release", "-p", "hrafn-ext", "--target", "wasm32-unknown-unknown"]));
+}
+
+fn package_addons() {
     let dist = dist();
     let _ = std::fs::remove_dir_all(&dist);
     package_extension(&dist);
@@ -126,21 +145,14 @@ pub fn build() {
 /// x86_64-pc-windows-gnu: `rustup target add x86_64-pc-windows-gnu`).
 #[cfg(unix)]
 fn windows() {
-    build();
+    compile_extension();
+    package_addons();
     let root = root();
     let mut cmd = Command::new("cargo");
     cmd.current_dir(&root).args(["build", "--locked", "--release", "-p", "hrafn", "--target", pack::WINDOWS_TARGET]);
     pack::windows_cross_env(&mut cmd, &root);
     run(&mut cmd);
     pack::windows_release(&root, &dist(), &dist_firefox());
-}
-
-fn compile() {
-    let root = root();
-    run(Command::new("cargo").current_dir(&root).args(["build", "--locked", "--release", "-p", "hrafn"]));
-    run(Command::new("cargo")
-        .current_dir(&root)
-        .args(["build", "--locked", "--release", "-p", "hrafn-ext", "--target", "wasm32-unknown-unknown"]));
 }
 
 fn package_extension(dist: &Path) {
@@ -286,6 +298,7 @@ fn main() {
         Some("windows") => windows(),
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         Some("update-packages") => {
+            compile_native();
             windows();
             pack::linux_release(&root(), &dist(), &dist_firefox()).expect("build Linux update package");
         }

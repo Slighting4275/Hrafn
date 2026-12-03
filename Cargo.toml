@@ -8,9 +8,12 @@ edition = "2024"
 license = "MIT"
 
 [profile.release]
-lto = true
+lto = "thin"
 codegen-units = 1
 strip = true
+
+[profile.release.package.hrafn]
+codegen-units = 8
 
 [profile.release.package.hrafn-ext]
 opt-level = "s"

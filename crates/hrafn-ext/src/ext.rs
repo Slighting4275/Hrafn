@@ -740,23 +740,7 @@ async fn debugger_page_command(r: &Request, tab: i64) -> Result<Value, String> {
             let Some(before) = before else {
                 return Ok(json!("(first read of this tab; run diff again after the page changes)"));
             };
-            // Refs are renumbered on every read, so compare lines without them.
-            let strip = |l: &str| match l.rfind(" [e") {
-                Some(i) if l.ends_with(']') => l[..i].to_string(),
-                _ => l.to_string(),
-            };
-            let old: Vec<String> = before.lines().map(strip).collect();
-            let new: Vec<String> = tree.lines().map(strip).collect();
-            let mut out = String::new();
-            for l in old.iter().filter(|l| !new.contains(l)) {
-                out.push_str(&format!("- {}\n", l.trim_start()));
-            }
-            for (l, raw) in new.iter().zip(tree.lines()) {
-                if !old.contains(l) {
-                    out.push_str(&format!("+ {}\n", raw.trim_start()));
-                }
-            }
-            Ok(json!(if out.is_empty() { "no changes".to_string() } else { out }))
+            Ok(json!(ax::diff(&before, &tree)))
         }
         "style" => match arg(r, "action").as_str().unwrap_or("add") {
             "add" => {

@@ -8,6 +8,36 @@ use std::collections::{HashMap, HashSet};
 const WRAPPERS: [&str; 6] = ["generic", "none", "InlineTextBox", "LineBreak", "presentation", "Section"];
 const MAX_NAME: usize = 120;
 
+/// Compare rendered outlines by line while ignoring renumbered element refs.
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) fn diff(before: &str, after: &str) -> String {
+    use std::fmt::Write as _;
+
+    if before == after {
+        return "no changes".into();
+    }
+
+    fn without_ref(line: &str) -> &str {
+        match line.rfind(" [e") {
+            Some(i) if line.ends_with(']') => &line[..i],
+            _ => line,
+        }
+    }
+
+    let old: HashSet<_> = before.lines().map(without_ref).collect();
+    let new: HashSet<_> = after.lines().map(without_ref).collect();
+    let removed = before.lines().map(without_ref).filter(|line| !new.contains(line));
+    let added = after.lines().filter(|line| !old.contains(without_ref(line)));
+    let mut out = String::new();
+    for line in removed {
+        writeln!(out, "- {}", line.trim_start()).unwrap();
+    }
+    for line in added {
+        writeln!(out, "+ {}", line.trim_start()).unwrap();
+    }
+    if out.is_empty() { "no changes".into() } else { out }
+}
+
 pub struct Rendered {
     pub tree: String,
     /// ref -> backend DOM node id
@@ -165,6 +195,17 @@ impl<'a> Walk<'a> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn diff_ignores_changed_refs_and_preserves_line_order_and_duplicates() {
+        let before = "  button Save [e1]\n  button Delete [e2]\n  button Delete [e3]\n  link Help [e4]\n";
+        let after = "  button Save [e8]\n  link Help [e9]\n  link About [e10]\n  button Confirm [e11]\n";
+        assert_eq!(
+            diff(before, after),
+            "- button Delete\n- button Delete\n+ link About [e10]\n+ button Confirm [e11]\n"
+        );
+        assert_eq!(diff("button Save [e1]", "button Save [e9]"), "no changes");
+    }
 
     fn node(id: &str, parent: Option<&str>, role: &str, name: &str, kids: &[&str], backend: i64) -> Value {
         let mut n = json!({

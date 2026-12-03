@@ -8,6 +8,14 @@ use std::collections::{HashMap, HashSet};
 const WRAPPERS: [&str; 6] = ["generic", "none", "InlineTextBox", "LineBreak", "presentation", "Section"];
 const MAX_NAME: usize = 120;
 
+// Keys read by the renderer, including the nested AXValue and AXProperty fields.
+// Chromium also supplies name sources, related nodes, and ignored reasons.
+#[cfg(target_arch = "wasm32")]
+pub(crate) const REPLY_KEYS: &[&str] = &[
+    "nodes", "nodeId", "parentId", "childIds", "backendDOMNodeId", "ignored",
+    "role", "name", "value", "properties",
+];
+
 /// Compare rendered outlines by line while ignoring renumbered element refs.
 #[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) fn diff(before: &str, after: &str) -> String {

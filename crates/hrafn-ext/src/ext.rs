@@ -8,7 +8,7 @@ use crate::{ax, keys};
 use futures_util::future::{Either, select};
 use hrafn_proto::Request;
 use hrafn_proto::command::TargetPoint;
-use js_sys::{Function, Reflect};
+use js_sys::{Array, Function, Reflect};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -66,6 +66,7 @@ const RECORDER_JS: &str = r#"(() => {
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::default();
+    static AX_REPLY_KEYS: Array = ax::REPLY_KEYS.iter().copied().map(JsValue::from_str).collect();
 }
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
@@ -93,7 +94,7 @@ pub fn start(page_action: Function, main_eval: Option<Function>) {
         &["chrome", "debugger", "onEvent"],
         Closure::<dyn FnMut(JsValue, JsValue, JsValue)>::new(|source: JsValue, method: JsValue, params: JsValue| {
             if let (Some(tab), Some(m)) = (get(&source, "tabId").as_f64(), method.as_string()) {
-                on_cdp_event(tab as i64, &m, from_js(params));
+                on_cdp_event(tab as i64, &m, params);
             }
         })
         .into_js_value(),
@@ -138,10 +139,20 @@ async fn handle(request: Request) -> Result<Value, String> {
 
 // ------------------------------------------------------------------ events
 
-fn on_cdp_event(tab: i64, method: &str, p: Value) {
+fn on_cdp_event(tab: i64, method: &str, params: JsValue) {
+    // DOM nodes and network metadata can be large even for events we discard.
+    if !matches!(method,
+        "Page.frameNavigated" | "Runtime.consoleAPICalled" | "Runtime.exceptionThrown"
+        | "Log.entryAdded" | "Network.requestWillBeSent" | "Network.responseReceived"
+        | "Network.loadingFinished" | "Network.loadingFailed" | "Network.eventSourceMessageReceived"
+        | "Runtime.bindingCalled" | "Fetch.requestPaused"
+    ) {
+        return;
+    }
     let Ok(session) = browser_tab(tab) else {
         return;
     };
+    let p = from_js(params);
     let t = now();
     if method == "Page.frameNavigated" && p["frame"].get("parentId").is_none() {
         session.navigated(&p["frame"]["url"], p["frame"]["loaderId"].as_str(), t);
@@ -298,11 +309,17 @@ impl BrowserDebugger for ChromeDebugger {
         ).await.map_err(|error| format!("{method}: {error}"))?;
         // A single JSON transfer avoids a Wasm boundary call for each field of
         // a browser tree or a structured evaluation result.
-        let structured_eval = method == "Runtime.evaluate"
-            && get(&get(&reply, "result"), "value").is_object();
-        if (structured_eval || matches!(method, "Accessibility.getFullAXTree" | "Accessibility.queryAXTree"))
-            && let Ok(json) = js_sys::JSON::stringify(&reply)
-            && let Some(encoded) = json.as_string()
+        let bulk = match method {
+            "Accessibility.getFullAXTree" | "Accessibility.queryAXTree" => {
+                AX_REPLY_KEYS.with(|keys| js_sys::JSON::stringify_with_replacer(&reply, keys))
+                    .ok()
+            }
+            "Runtime.evaluate" if get(&get(&reply, "result"), "value").is_object() => {
+                js_sys::JSON::stringify(&reply).ok()
+            }
+            _ => None,
+        };
+        if let Some(encoded) = bulk.and_then(|json| json.as_string())
             && let Ok(tree) = serde_json::from_str(&encoded)
         {
             return Ok(tree);
@@ -357,15 +374,18 @@ async fn wait_load(tab: i64, load: Load) -> Result<Value, String> {
 }
 
 async fn eval(tab: i64, expr: &str) -> Result<Value, String> {
-    let r = cdp(tab, "Runtime.evaluate", json!({"expression": expr, "returnByValue": true, "awaitPromise": true, "userGesture": true})).await?;
+    let mut r = cdp(tab, "Runtime.evaluate", json!({"expression": expr, "returnByValue": true, "awaitPromise": true, "userGesture": true})).await?;
     if let Some(d) = r.get("exceptionDetails") {
         let msg = d["exception"]["description"].as_str().or(d["text"].as_str()).unwrap_or("exception").to_string();
         return Err(msg);
     }
-    let res = &r["result"];
-    Ok(match res.get("value") {
-        Some(v) => v.clone(),
-        None => res["description"].clone().as_str().map(|s| json!(s)).unwrap_or_else(|| json!(res["type"])),
+    let res = r.as_object_mut().and_then(|fields| fields.remove("result"));
+    Ok(match res {
+        Some(Value::Object(mut fields)) => fields.remove("value")
+            .or_else(|| fields.remove("description").filter(Value::is_string))
+            .or_else(|| fields.remove("type"))
+            .unwrap_or(Value::Null),
+        _ => Value::Null,
     })
 }
 

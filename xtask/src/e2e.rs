@@ -75,10 +75,8 @@ function pick(el) { document.getElementById('model').innerHTML = el.textContent 
 function unit(role, label) { const d = document.createElement('div'); d.setAttribute('data-content-search-unit-key', 'conv-x:' + (n++) + ':' + role);
   const h = document.createElement('h5'); h.textContent = label; d.appendChild(h); const body = document.createElement('div'); d.appendChild(body);
   document.getElementById('thread').appendChild(d); return body; }
-document.getElementById('prompt-textarea').addEventListener('keydown', (e) => {
-  if (e.key !== 'Enter') return;
-  e.preventDefault();
-  const box = document.getElementById('prompt-textarea');
+const box = document.getElementById('prompt-textarea');
+function send() {
   const prompt = box.textContent.trim(); box.textContent = '';
   unit('user', 'You said:').textContent = prompt;
   const a = unit('assistant', 'ChatGPT said:');
@@ -87,7 +85,27 @@ document.getElementById('prompt-textarea').addEventListener('keydown', (e) => {
   let i = 0;
   const t = setInterval(() => { a.textContent += (i ? ' ' : '') + words[i++]; if (i >= words.length) { clearInterval(t); stop.remove(); } }, 80);
   stop.onclick = () => { clearInterval(t); stop.remove(); };
-});
+}
+if (location.search.startsWith('?send-button')) {
+  const enableDelay = location.search === '?send-button-slow' ? 450 : 50;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.setAttribute('aria-label', 'Send prompt');
+  button.textContent = 'Send';
+  button.disabled = true;
+  button.onclick = () => { button.disabled = true; send(); };
+  box.after(button);
+  box.addEventListener('input', () => {
+    button.disabled = true;
+    setTimeout(() => { button.disabled = !box.textContent.trim(); }, enableDelay);
+  });
+} else {
+  box.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    send();
+  });
+}
 </script></body></html>"#;
 
 const FAKE_LINKEDIN_JOB: &str = r#"<!doctype html><html><head><title>Warehouse Lead | Example Freight | LinkedIn</title></head><body>
@@ -373,6 +391,10 @@ fn page_commands(c: &mut Ctx<'_>, site: &str, work: &Path) {
     c.check("reload", &["reload"], |o| o.contains("Hrafn test page"));
     c.check("wait-stable", &["wait-stable"], |o| o.contains("stable"));
     let tree = c.check("read tree", &["read", "--tree-only"], |o| o.contains("heading \"Hrafn test\"") && o.contains("button \"Press me\""));
+    c.check("scoped tree keeps the accessible name and value", &["read", "#name", "--tree-only"], |o| {
+        o.contains(r#"textbox "Your name" (value="old") [e1]"#)
+    });
+    let tree = c.check("restore full-tree refs", &["read", "--tree-only"], |o| o == tree);
     let button_ref = tree
         .lines()
         .find(|l| l.contains("button \"Press me\""))
@@ -755,6 +777,9 @@ fn site_adapters(c: &mut Ctx<'_>, site: &str, work: &Path) {
     }
     c.check("chatgpt switch", &["chatgpt", "switch", "conv-two"], |o| o.contains("conv-two"));
     c.check("chatgpt switch landed", &["eval", "location.pathname"], |o| o.trim() == "/c/conv-two");
+    c.check("open a chat with a delayed send control", &["open", &format!("{site}/chatgpt?send-button-slow")], |o| o.contains("ChatGPT"));
+    c.check("chatgpt sends when the control becomes enabled", &["chatgpt", "send", "--timeout", "5", "Delayed control"], |o| o.trim() == "You said: Delayed control. Ravens fly at dawn.");
+    c.check("the delayed control submitted exactly once", &["eval", "document.querySelectorAll('#thread > div').length"], |o| o.trim() == "2");
 
     c.check("linkedin job", &["linkedin", "job", &format!("{site}/li/job")], |o| {
         o.contains("title: Warehouse Lead") && o.contains("company: Example Freight") && o.contains("Springfield, WA") && o.contains("Lead a small warehouse team")

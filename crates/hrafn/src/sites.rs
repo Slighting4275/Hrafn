@@ -78,6 +78,40 @@ const CHATGPT_MESSAGES: &str = include_str!("sites/chatgpt_messages.js");
 /// buttons, so only *visible* matches count.
 const STOP_BUTTONS: &str = "[data-testid=\"stop-button\"], button[aria-label=\"Stop\" i], button[aria-label*=\"stop streaming\" i], button[aria-label*=\"stop generating\" i]";
 const MODEL_BUTTONS: &str = "[data-testid=\"model-switcher-dropdown-button\"], button[aria-label*=\"ChatGPT model\" i], button[aria-label*=\"Model selector\" i]";
+const SEND_BUTTONS: &str = r#"[data-testid="send-button"], button[aria-label="Send prompt" i], button[aria-label*="Send message" i]"#;
+
+// The composer can enable or replace Send asynchronously after receiving input.
+// Wake as soon as it is usable, with the original grace period for Enter-only layouts.
+const WAIT_FOR_SEND: &str = r#"(selectors => new Promise(resolve => {
+  const visible = () => Array.from(document.querySelectorAll(selectors))
+    .filter(button => button.getClientRects().length > 0);
+  function finish(result) {
+    observer.disconnect();
+    clearTimeout(enterTimer);
+    clearTimeout(sendTimer);
+    resolve(result);
+  }
+  function check() {
+    const ready = visible().find(button => !button.matches(':disabled, [aria-disabled="true"]'));
+    if (!ready) return false;
+    ready.scrollIntoView({ block: 'center' });
+    const rect = ready.getBoundingClientRect();
+    finish({ point: [rect.x + rect.width / 2, rect.y + rect.height / 2] });
+    return true;
+  }
+  const observer = new MutationObserver(check);
+  const enterTimer = setTimeout(() => {
+    if (!check() && visible().length === 0) finish({ disabled: false });
+  }, 300);
+  const sendTimer = setTimeout(() => {
+    if (!check()) finish({ disabled: true });
+  }, 1000);
+  observer.observe(document, {
+    subtree: true, childList: true, attributes: true,
+    attributeFilter: ['disabled', 'aria-disabled', 'aria-label', 'data-testid', 'class', 'style', 'hidden'],
+  });
+  check();
+}))"#;
 
 const CHATGPT_STATE: &str = r#"(() => {
   const visible = (sel) => [...document.querySelectorAll(sel)].find((e) => e.getClientRects().length > 0);
@@ -302,11 +336,15 @@ impl Conversation for ChatGptPage<'_> {
     }
 
     fn submit(&self) -> Result<(), String> {
-        let selectors = r#"[data-testid="send-button"], button[aria-label="Send prompt" i], button[aria-label*="Send message" i]"#;
-        match visible_control(self.rpc, self.tab, selectors)? {
-            Some(point) => (self.rpc)(Click::NAME, Click::at(point), Some(self.tab))?,
-            None => (self.rpc)("keys", json!({"combo": "Enter"}), Some(self.tab))?,
-        };
+        let control = eval(self.rpc, Some(self.tab), &format!("{WAIT_FOR_SEND}({})", js_str(SEND_BUTTONS)))?;
+        if let Some(point) = control.get("point") {
+            let point = serde_json::from_value::<[f64; 2]>(point.clone()).map_err(|_| "invalid send control coordinates")?;
+            (self.rpc)(Click::NAME, Click::at(point), Some(self.tab))?;
+        } else if control["disabled"] == false {
+            (self.rpc)("keys", json!({"combo": "Enter"}), Some(self.tab))?;
+        } else {
+            return Err("the ChatGPT send control did not become enabled".into());
+        }
         Ok(())
     }
 }

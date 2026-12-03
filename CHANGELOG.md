@@ -4,6 +4,19 @@ This log covers Hrafn's `main` branch from its first commits through the latest
 published update. Build numbers identify [GitHub Releases][releases]. Release
 dates are in UTC. Earlier entries describe source history.
 
+## [Build 14][build-14] · 2026-12-03
+
+- Commands such as `hrafn --json eval` and `hrafn --json tabs` write compact
+  JSON directly from the native host's reply. The CLI skips rebuilding and
+  indenting the result. JSON values, nested results, and Unicode are preserved.
+- The 12,000-row JSON payload shrank from 1,563,566 to 975,565 bytes.
+  In 12 paired samples per package on each native runner,
+  the median fell from 245.9 to 204.7 ms on Linux and from 217.3 to 185.2 ms
+  on Windows.
+- Both platforms passed all 235 browser regression checks. The release
+  workflow also passed the Windows scheduled-updater test.
+  [Native benchmark results][bench-14] · [Release checks][checks-14]
+
 ## [Build 13][build-13] · 2026-12-03
 
 - Chromium reuses the ready debugger target for repeated `eval` calls.
@@ -214,6 +227,7 @@ a release.
   and renderer inputs and a host test for concurrent clients.
 
 [releases]: https://github.com/Slighting4275/Hrafn/releases
+[build-14]: https://github.com/Slighting4275/Hrafn/releases/tag/main-14-72b85069408e02533472207ed7a89443bed8b789
 [build-13]: https://github.com/Slighting4275/Hrafn/releases/tag/main-13-91b40bb89796ece1c51124e87e6687b6ad9bee50
 [build-12]: https://github.com/Slighting4275/Hrafn/releases/tag/main-12-bc54aebf3e720a47c440e35297b002c28c13083c
 [build-11]: https://github.com/Slighting4275/Hrafn/releases/tag/main-11-34b34a071fbebde5b91fbf4a7320510e4252467d
@@ -226,6 +240,8 @@ a release.
 [build-4]: https://github.com/Slighting4275/Hrafn/releases/tag/main-4-e898550d84fd9bd4d9d53782a8177e2610667724
 [build-3]: https://github.com/Slighting4275/Hrafn/releases/tag/main-3-96527982de98c789cd128ac31142637b8b39afaf
 [build-2]: https://github.com/Slighting4275/Hrafn/releases/tag/main-2-90b2e769a4943f76dfa4bc532d3c62e2d2227d65
+[bench-14]: https://github.com/Slighting4275/Hrafn/actions/runs/47117975913
+[checks-14]: https://github.com/Slighting4275/Hrafn/actions/runs/47120258790
 [bench-13]: https://github.com/Slighting4275/Hrafn/actions/runs/47066779027
 [bench-13-reverse]: https://github.com/Slighting4275/Hrafn/actions/runs/47067656012
 [checks-13]: https://github.com/Slighting4275/Hrafn/actions/runs/47114859772

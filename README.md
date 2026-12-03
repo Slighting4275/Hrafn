@@ -206,6 +206,17 @@ see the current target or `--tab ID` to select a tab for one command.
 On Chromium, `hrafn read main --tree-only` reads the accessibility subtree
 matching the `main` selector. Use `--max-chars` to adjust the output limit.
 
+### JSON output
+
+Put `--json` before the command to get machine-readable output. Commands such
+as `eval` and `tabs` write compact JSON on one line.
+
+```sh
+hrafn --json eval '({title: document.title, url: location.href})'
+```
+
+Pipe the result through `jq .` for indentation when reading it in a terminal.
+
 ### Sites: ChatGPT, LinkedIn, Google Docs
 
 These work in your own signed-in browser session and are built from the generic
@@ -266,8 +277,7 @@ stdin and prints only failed line numbers and a summary. Use it when plan
 arguments or results should stay out of terminal output.
 
 A *target* is a ref from `read` (`e12`) or a CSS selector. Run `read` again
-after navigation to get refs for the new page. Use `--json` for machine-readable
-output. Browser results such as `hrafn --json eval` are written as compact JSON.
+after navigation to get refs for the new page.
 
 ## Tests
 
@@ -343,8 +353,9 @@ browser profile. The Linux runner builds Hrafn before launching the fixture.
 Use the same browser version and sample count to compare timings.
 
 The benchmark checks each action's effect and prints the median and range for
-each CLI round trip. `--samples` sets the number of samples per action and
-defaults to five.
+each CLI round trip. It also reports the output size in bytes for the
+12,000-row browser reply. `--samples` sets the number of samples per action
+and defaults to five.
 
 ## License
 
